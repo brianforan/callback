@@ -84,6 +84,16 @@ Deriving from the description (code, no model):
 a run will use, and saving makes them explicit. The form offers the parser's technology names as
 suggestions (`technology_names` on the response).
 
+**Paste JSON** (frontend only, added 2026-12-16). The Search tab takes a pasted JSON object
+with the keys of `ScoutSettingsIn` and fills the form with it. Nothing is saved until the user
+presses Save. Keys the object leaves out keep the form's current values, and `limits` merges
+key by key. Before filling, the page checks every value against the form's own rules (enums,
+lengths, counts and limit ranges), names each value it refuses, and lists the fields that would
+change. `engine` is accepted and ignored, and any other unknown key is listed as ignored. In a
+paste, `must_have` and `rule_out` must be lists: the form can't hold `null`, which means
+"derive from the description". Prompt text is never taken from a paste: the judge's stored
+facts are shared by every user, so prompts change only in code.
+
 ## A run, in order
 
 1. **Match spec** (code). `must_have` (each with its implied names: Livewire, Lumen and Filament

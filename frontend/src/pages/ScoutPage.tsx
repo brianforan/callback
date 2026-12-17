@@ -5,6 +5,7 @@ import {
   Chip,
   Grid,
   Group,
+  Modal,
   NumberInput,
   Paper,
   Progress,
@@ -16,6 +17,7 @@ import {
   TextInput,
   Title,
 } from '@mantine/core';
+import { useDisclosure } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
 import { IconCheck, IconEye, IconLock, IconX } from '@tabler/icons-react';
 import { useState, type FormEvent } from 'react';
@@ -34,6 +36,16 @@ import {
   useSaveScout,
   useScout,
 } from '../lib/queries';
+import {
+  cleanTitlePhrases,
+  ENGINE,
+  LOCATION_MAX_LENGTH,
+  MAX_TECHNOLOGIES,
+  MAX_TITLE_PHRASES,
+  rangeFor,
+  readPastedSettings,
+  TITLE_PHRASE_MAX_LENGTH,
+} from '../lib/scoutSettings';
 import { SECTIONS } from '../lib/sections';
 import type {
   AgencyMode,
@@ -41,21 +53,14 @@ import type {
   PostingLevel,
   Relocation,
   Scout,
-  ScoutLimitRange,
   ScoutSettingsPayload,
   ScoutWorkBoundary,
   WorkMode,
 } from '../lib/types';
 
 const COLOR = SECTIONS.scout.color;
-// Matches the server's limit on a location.
-const LOCATION_MAX_LENGTH = 120;
-
-// Match the server's limits on title phrases and the work line.
-const MAX_TITLE_PHRASES = 15;
+// Matches the server's limit on the work line.
 const WORK_MAX_LENGTH = 200;
-const TITLE_PHRASE_MIN_LENGTH = 2;
-const TITLE_PHRASE_MAX_LENGTH = 60;
 // Suggested to profiles that use the built-in software skills: the titles Scout once offered.
 const SOFTWARE_TITLE_PHRASES = [
   'forward deployed',
@@ -66,29 +71,6 @@ const SOFTWARE_TITLE_PHRASES = [
   'automation engineer',
   'integration engineer',
 ];
-
-/** Typed phrases as the server keeps them: spaces tidied, quotes dropped, too-short and repeated
- * ones left out. */
-function cleanTitlePhrases(phrases: string[]): string[] {
-  const seen = new Set<string>();
-  return phrases
-    .map((phrase) => phrase.replaceAll('"', ' ').split(/\s+/).filter(Boolean).join(' '))
-    .filter((phrase) => {
-      const key = phrase.toLowerCase();
-      if (phrase.length < TITLE_PHRASE_MIN_LENGTH || seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-}
-
-// Scout's one engine, as the server stores it. Its ranges and past runs are keyed so.
-const ENGINE = 'companies';
-
-function rangeFor(config: Scout, key: string): ScoutLimitRange {
-  const base = config.limits.find((limit) => limit.key === key);
-  if (!base) throw new Error(`No Scout limit named ${key}`);
-  return base.by_engine?.[ENGINE] ?? base;
-}
 
 // The limits the form shows, in this order. Every other limit keeps its saved value.
 const SHOWN_LIMITS = ['target_leads', 'max_pages', 'max_searches', 'max_minutes'];
@@ -452,7 +434,98 @@ function WorkLine({ boundary, locked }: { boundary: ScoutWorkBoundary | null; lo
   );
 }
 
+const PASTE_PLACEHOLDER = `{
+  "description": "Backend work on Laravel apps for operations teams",
+  "must_have": ["Laravel"],
+  "rule_out": ["MuleSoft"],
+  "levels": ["mid", "senior"],
+  "work_modes": ["remote"],
+  "limits": { "target_leads": 25 }
+}`;
+
+/** Settings pasted as JSON, such as from another assistant, checked and shown as changes
+ * before they fill the form. Nothing is saved here. */
+function PasteSettingsModal({
+  opened,
+  onClose,
+  config,
+  draft,
+  onFill,
+}: {
+  opened: boolean;
+  onClose: () => void;
+  config: Scout;
+  draft: ScoutSettingsPayload;
+  onFill: (settings: ScoutSettingsPayload) => void;
+}) {
+  const [text, setText] = useState('');
+  const result = text.trim() ? readPastedSettings(text, draft, config) : null;
+
+  function fill() {
+    if (!result?.ok) return;
+    onFill(result.settings);
+    setText('');
+    onClose();
+  }
+
+  return (
+    <Modal opened={opened} onClose={onClose} title="Paste settings as JSON" size="lg">
+      <Stack gap="sm">
+        <Text size="sm" c="dimmed">
+          Uses the settings&rsquo; own key names. Keys you leave out keep what the form shows.
+          Nothing is saved until you press Save settings.
+        </Text>
+        <Textarea
+          aria-label="Settings JSON"
+          placeholder={PASTE_PLACEHOLDER}
+          autosize
+          minRows={9}
+          maxRows={20}
+          ff="monospace"
+          value={text}
+          onChange={(event) => setText(event.currentTarget.value)}
+          data-autofocus
+        />
+        {result && !result.ok && (
+          <Alert color="red" variant="light" title="Can't use this yet">
+            <Stack gap={4}>
+              {result.errors.map((error) => (
+                <Text key={error} size="sm">
+                  {error}
+                </Text>
+              ))}
+            </Stack>
+          </Alert>
+        )}
+        {result?.ok && (
+          <Stack gap={4}>
+            <Text size="sm">
+              {result.changed.length
+                ? `Would change: ${result.changed.join(', ')}.`
+                : 'Nothing would change.'}
+            </Text>
+            {result.ignored.length > 0 && (
+              <Text size="xs" c="dimmed">
+                Ignored, not Scout settings: {result.ignored.join(', ')}.
+              </Text>
+            )}
+          </Stack>
+        )}
+        <Group justify="flex-end" gap="xs">
+          <Button variant="default" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button color={COLOR} disabled={!result?.ok || !result.changed.length} onClick={fill}>
+            Fill the form
+          </Button>
+        </Group>
+      </Stack>
+    </Modal>
+  );
+}
+
 function ScoutForm({ config }: { config: Scout }) {
+  const [pasting, paste] = useDisclosure(false);
   const save = useSaveScout();
   const profiles = useProfiles();
   const saved = toPayload(config.settings);
@@ -538,7 +611,7 @@ function ScoutForm({ config }: { config: Scout }) {
                   data={config.technology_names ?? []}
                   value={draft.must_have}
                   onChange={(values) => update({ must_have: values })}
-                  maxTags={12}
+                  maxTags={MAX_TECHNOLOGIES}
                   clearable
                   disabled={locked}
                 />
@@ -566,7 +639,7 @@ function ScoutForm({ config }: { config: Scout }) {
                 data={config.technology_names ?? []}
                 value={draft.rule_out}
                 onChange={(values) => update({ rule_out: values })}
-                maxTags={12}
+                maxTags={MAX_TECHNOLOGIES}
                 clearable
                 disabled={locked}
               />
@@ -793,7 +866,17 @@ function ScoutForm({ config }: { config: Scout }) {
                 >
                   Reset to defaults
                 </Button>
+                <Button variant="subtle" color="gray" disabled={locked} onClick={paste.open}>
+                  Paste JSON
+                </Button>
               </Group>
+              <PasteSettingsModal
+                opened={pasting}
+                onClose={paste.close}
+                config={config}
+                draft={draft}
+                onFill={setEdited}
+              />
               {config.settings.updated_at && (
                 <Text size="xs" c="dimmed">
                   Last saved {formatDateTime(config.settings.updated_at)}

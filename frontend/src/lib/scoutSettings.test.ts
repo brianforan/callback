@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { readPastedSettings } from './scoutSettings';
+import { pasteFormat, readPastedSettings } from './scoutSettings';
 import type { Scout, ScoutSettingsPayload } from './types';
 
 const config = {
@@ -117,5 +117,38 @@ describe('pasted Scout settings', () => {
     expect(read([{ fit_mode: 'wide' }]).ok).toBe(false);
     expect(read('wide').ok).toBe(false);
     expect(readPastedSettings('{"fit_mode": ', current, config).ok).toBe(false);
+  });
+});
+
+describe('the format given to an assistant', () => {
+  const format = pasteFormat(config);
+
+  it('names every key, allowed value and range the paste checks', () => {
+    for (const key of [
+      'description',
+      'must_have',
+      'rule_out',
+      'levels',
+      'title_families',
+      'work_modes',
+      'location',
+      'relocation',
+      'posted_within_days',
+      'fit_mode',
+      'agency_mode',
+      'limits',
+    ]) {
+      expect(format).toContain(`"${key}"`);
+    }
+    expect(format).toContain('"intern" | "junior" | "mid" | "senior" | "staff" | "principal" | "manager"');
+    expect(format).toContain('7 | 14 | 30 | null');
+    expect(format).toContain('"target_leads": whole number, 1 to 60');
+    expect(format).toContain('at most 600 characters');
+    expect(format).toContain('Laravel, PostgreSQL, MuleSoft');
+  });
+
+  it('gives an example the paste accepts', () => {
+    const example = format.slice(format.indexOf('Example:') + 'Example:'.length);
+    expect(readPastedSettings(example, current, config).ok).toBe(true);
   });
 });

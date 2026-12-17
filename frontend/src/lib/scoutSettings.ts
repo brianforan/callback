@@ -62,6 +62,61 @@ const FIELD_LABELS: Record<Exclude<keyof ScoutSettingsPayload, 'engine' | 'limit
   agency_mode: 'Agency listings',
 };
 
+function choices(values: readonly (string | number)[]): string {
+  return values.map((value) => JSON.stringify(value)).join(' | ');
+}
+
+/** What a paste may hold, as plain text another model can follow. Built from the rules
+ * readPastedSettings checks, so the two agree. */
+export function pasteFormat(config: Scout): string {
+  const limitLines = config.limits.map((limit) => {
+    const range = rangeFor(config, limit.key);
+    return `    "${limit.key}": whole number, ${range.minimum} to ${range.maximum} (default ${range.default}). ${range.label}: ${range.help}`;
+  });
+  const firstLimit = config.limits[0];
+  const example = {
+    description: 'Backend work on Laravel apps for operations and finance teams.',
+    must_have: ['Laravel'],
+    rule_out: ['MuleSoft'],
+    levels: ['mid', 'senior'],
+    title_families: ['backend engineer', 'software engineer'],
+    work_modes: ['remote'],
+    location: 'Philadelphia, PA',
+    relocation: 'none',
+    posted_within_days: config.posted_within_options.at(-1) ?? null,
+    fit_mode: 'balanced',
+    agency_mode: 'skip',
+    limits: firstLimit ? { [firstLimit.key]: rangeFor(config, firstLimit.key).default } : {},
+  };
+  const names = config.technology_names ?? [];
+
+  return [
+    'Write settings for Scout, a job search that finds leads for one person. Answer with one JSON object and nothing else.',
+    'Every key is optional: a key you leave out keeps its current value. Use only these keys and values.',
+    '',
+    `"description": text, at most ${config.description_max_length} characters. The day-to-day work the person wants, in plain words. A model judging each job reads it as "What the person wants". A "no X" written here isn't enforced in code; put X in rule_out.`,
+    `"must_have": list of technology names, at most ${MAX_TECHNOLOGIES}. Strict: a job is kept only if its own work uses at least one of them (named in the title or requirements, not only as a nice-to-have). [] means no stack rule. Never null. Best with 1 to 4 names; leave it [] for non-technical work and rely on title_families.`,
+    `"rule_out": list of technology names, at most ${MAX_TECHNOLOGIES}. Jobs that require any of them are left out. [] for none. Never null.`,
+    `"levels": list of ${choices(LEVELS)}. One level either side of a pick is kept as a stretch. [] means any level except intern and manager; "manager" means managing people.`,
+    `"title_families": list of job title phrases, at most ${MAX_TITLE_PHRASES}, each ${TITLE_PHRASE_MIN_LENGTH} to ${TITLE_PHRASE_MAX_LENGTH} characters. Each is matched as an exact phrase in job titles, so keep them short, common and lowercase, with no level words ("backend engineer", not "Senior Backend Engineer II"). Without must_have, a job's title must contain one of them.`,
+    `"work_modes": list of ${choices(WORK_MODES)}. [] for any.`,
+    `"location": text, at most ${LOCATION_MAX_LENGTH} characters: where the person lives, such as "Philadelphia, PA" or "US East Coast". "" for anywhere.`,
+    `"relocation": ${choices(RELOCATIONS)}. For onsite and hybrid jobs: "none" means within commuting distance of location, "metro" means they'd move to one of the 50 or so largest US metro areas, "anywhere" means anywhere in the US.`,
+    `"posted_within_days": ${choices(config.posted_within_options)} | null (any time).`,
+    `"fit_mode": ${choices(FIT_MODES)}. How far the person's own gaps may go: "wide" keeps stretches, "balanced" keeps jobs they meet most of, "close" keeps only near-complete matches. It never loosens must_have or levels.`,
+    `"agency_mode": ${choices(['include', 'skip'])}. Whether to keep jobs posted by staffing or recruiting agencies.`,
+    '"limits": object of where a run stops; give only the ones to change:',
+    ...limitLines,
+    '',
+    names.length
+      ? `Technology names Callback knows (use these spellings; any other name is matched exactly as written): ${names.join(', ')}.`
+      : 'Technology names are matched exactly as written.',
+    '',
+    'Example:',
+    JSON.stringify(example, null, 2),
+  ].join('\n');
+}
+
 export type PasteResult =
   | { ok: false; errors: string[] }
   | { ok: true; settings: ScoutSettingsPayload; changed: string[]; ignored: string[] };

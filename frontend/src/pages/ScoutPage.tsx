@@ -3,6 +3,7 @@ import {
   Anchor,
   Button,
   Chip,
+  CopyButton,
   Grid,
   Group,
   Modal,
@@ -19,7 +20,7 @@ import {
 } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
-import { IconCheck, IconEye, IconLock, IconX } from '@tabler/icons-react';
+import { IconCheck, IconCopy, IconEye, IconLock, IconX } from '@tabler/icons-react';
 import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 
@@ -42,6 +43,7 @@ import {
   LOCATION_MAX_LENGTH,
   MAX_TECHNOLOGIES,
   MAX_TITLE_PHRASES,
+  pasteFormat,
   rangeFor,
   readPastedSettings,
   TITLE_PHRASE_MAX_LENGTH,
@@ -471,10 +473,27 @@ function PasteSettingsModal({
   return (
     <Modal opened={opened} onClose={onClose} title="Paste settings as JSON" size="lg">
       <Stack gap="sm">
-        <Text size="sm" c="dimmed">
-          Uses the settings&rsquo; own key names. Keys you leave out keep what the form shows.
-          Nothing is saved until you press Save settings.
-        </Text>
+        <Group justify="space-between" align="flex-start" wrap="nowrap" gap="sm">
+          <Text size="sm" c="dimmed">
+            Uses the settings&rsquo; own key names. Keys you leave out keep what the form shows.
+            Nothing is saved until you press Save settings. Give an assistant the format to
+            write it for you.
+          </Text>
+          <CopyButton value={pasteFormat(config)}>
+            {({ copied, copy }) => (
+              <Button
+                size="xs"
+                variant="light"
+                color={copied ? 'green' : COLOR}
+                leftSection={copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
+                onClick={copy}
+                style={{ flexShrink: 0 }}
+              >
+                {copied ? 'Copied' : 'Copy format'}
+              </Button>
+            )}
+          </CopyButton>
+        </Group>
         <Textarea
           aria-label="Settings JSON"
           placeholder={PASTE_PLACEHOLDER}

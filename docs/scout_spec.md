@@ -94,6 +94,11 @@ paste, `must_have` and `rule_out` must be lists: the form can't hold `null`, whi
 "derive from the description". Prompt text is never taken from a paste: the judge's stored
 facts are shared by every user, so prompts change only in code.
 
+**Copy format** in the paste box copies a plain-text spec for another model: every key with its
+type, allowed values, ranges and meaning, the profile's known technology names, an example, and
+a request to answer with the JSON object only. The text is built from the same rules and ranges
+the paste is checked by, so the two always agree.
+
 ## A run, in order
 
 1. **Match spec** (code). `must_have` (each with its implied names: Livewire, Lumen and Filament

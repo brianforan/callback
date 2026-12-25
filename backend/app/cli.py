@@ -13,7 +13,7 @@ from app.companies.lists import seed_catalog
 from app.config import get_settings
 from app.db import SessionLocal
 from app.logs import configure_logging
-from app.models import ApiToken, Resume, Role, User
+from app.models import ApiToken, Resume, Role, TokenScope, User
 from app.postings.store import sync_postings
 from app.postings.text import queue_missing_texts
 from app.profiles import first_profile
@@ -56,14 +56,18 @@ def create_user(email: str) -> int:
     return 0
 
 
-def create_token(email: str, name: str) -> int:
+def create_token(email: str, name: str, scope: TokenScope = TokenScope.FULL) -> int:
     with SessionLocal() as db:
         user = db.scalar(select(User).where(User.email == email.strip().lower()))
         if user is None:
             logger.error("No user with email %s", email)
             return 1
         token = generate_api_token()
-        db.add(ApiToken(user_id=user.id, name=name, token_hash=hash_api_token(token)))
+        db.add(
+            ApiToken(
+                user_id=user.id, name=name, token_hash=hash_api_token(token), scope=scope.value
+            )
+        )
         db.commit()
     # Stdout carries only the token so scripts can capture it; it is never shown again.
     sys.stdout.write(f"{token}\n")
@@ -209,6 +213,13 @@ def main() -> int:
     token_parser = commands.add_parser("create-token", help="Create an API token")
     token_parser.add_argument("--email", required=True)
     token_parser.add_argument("--name", default="cli")
+    token_parser.add_argument(
+        "--scope",
+        type=TokenScope,
+        choices=list(TokenScope),
+        default=TokenScope.FULL,
+        help="scout_read can only export Scout runs (make scout-runs); full can do anything",
+    )
 
     sync_parser = commands.add_parser(
         "sync-postings", help="Create missing postings from applications and re-parse all"
@@ -263,7 +274,7 @@ def main() -> int:
         return fetch_posting_texts(args.email)
     if args.command == "refresh-resumes":
         return refresh_resume_text(args.email)
-    return create_token(args.email, args.name)
+    return create_token(args.email, args.name, args.scope)
 
 
 if __name__ == "__main__":

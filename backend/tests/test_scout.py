@@ -3,11 +3,14 @@ from datetime import UTC, date, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 
-from app.models import ScoutRun, ScoutSettings, TailorStatus, User
+from app.cli import create_token
+from app.main import app
+from app.models import Profile, ScoutRun, ScoutSettings, TailorStatus, TokenScope, User
 from app.routers import scout as scout_router
 from app.schemas import ScoutServiceResult
 from app.scout import worker as scout_worker
@@ -929,6 +932,16 @@ def test_a_label_is_limited_in_length(client, session_factory):
     assert client.post("/api/scout/runs", json={"label": "x" * 60}).status_code == 201
 
 
+def test_scout_shows_the_skills_the_fact_sheet_allows(client):
+    assert client.get("/api/scout").json()["fact_sheet_skills"] == []
+    sheet = (
+        "## Skills status\n| Skill | Status |\n| --- | --- |\n"
+        "| Docker, Go | Claimable |\n| Java | Never claim |\n| SQL | Secondary |"
+    )
+    assert client.put("/api/fact-sheet", json={"content": sheet}).status_code == 200
+    assert client.get("/api/scout").json()["fact_sheet_skills"] == ["Docker", "Go", "SQL"]
+
+
 def test_must_use_rule_out_and_levels_are_saved_and_reach_the_run(client, session_factory):
     _make_premium(session_factory)
     # Never saved: the description's technologies stand in, and a "no" rules one out.
@@ -990,3 +1003,88 @@ def test_a_run_from_before_must_use_reads_it_from_the_description(client, sessio
         payload = build_payload(db, old, date(2026, 11, 3))
         assert "must_have" not in payload and payload["levels"] == []
         assert spec_from_payload(payload).must_have == ("Laravel",)
+
+
+FUNNEL = {
+    "scanned": 10,
+    "left_out": {"level": 4},
+    "remembered": {"judged": 1},
+    "queued": 5,
+    "judged": 4,
+    "turned_down": {"stack": 3},
+    "kept": 1,
+    "unread": 1,
+}
+
+
+def test_a_run_shows_its_counts_settings_and_whole_notes(client, session_factory):
+    _save_settings(client, session_factory, must_have=["Laravel"])
+    client.post("/api/scout/runs")
+    note = "x" * 1_000
+    steps = [{"kind": "note", "detail": note, "request": 0}]
+    _run_worker(session_factory, lambda payload: _result(funnel=FUNNEL, steps=steps))
+    [run] = client.get("/api/scout/runs").json()
+    assert run["funnel"] == {"closed": 0, "repeats": 0, "failed": 0, **FUNNEL}
+    assert run["settings"]["must_have"] == ["Laravel"]
+    assert run["settings"]["posted_within_days"] == 14
+    assert run["steps"][0]["detail"] == note
+    # A later change to the saved settings doesn't alter what the run says it used.
+    _save_settings(client, session_factory, must_have=["Go"])
+    [run] = client.get("/api/scout/runs").json()
+    assert run["settings"]["must_have"] == ["Laravel"]
+
+
+def test_a_run_from_before_counts_has_none(client, session_factory):
+    _save_settings(client, session_factory)
+    client.post("/api/scout/runs")
+    _run_worker(session_factory, lambda payload: _result())
+    [run] = client.get("/api/scout/runs").json()
+    assert run["funnel"] is None
+
+
+def test_the_export_has_every_profiles_runs_and_only_the_users(
+    client, other_client, session_factory
+):
+    with session_factory() as db:
+        user = db.scalar(select(User).where(User.email == "owner@example.com"))
+        other = db.scalar(select(User).where(User.email == "other@example.com"))
+        profiles = [Profile(user_id=user.id, name=name) for name in ("Software", "Sales")]
+        db.add_all(profiles)
+        db.flush()
+        owners = [(user, profile.id) for profile in profiles] + [(user, None), (other, None)]
+        for owner, profile_id in owners:
+            db.add(
+                ScoutRun(
+                    user_id=owner.id,
+                    profile_id=profile_id,
+                    status=TailorStatus.DONE.value,
+                    settings={},
+                )
+            )
+        db.commit()
+        expected = {str(profiles[0].id), str(profiles[1].id), None}
+    runs = client.get("/api/scout/runs/export").json()
+    assert len(runs) == 3
+    assert {run["profile_id"] for run in runs} == expected
+
+
+def test_a_scout_read_token_exports_runs_and_nothing_else(
+    client, session_factory, capsys, monkeypatch
+):
+    monkeypatch.setattr("app.cli.SessionLocal", session_factory)
+    tokens = {}
+    for scope in TokenScope:
+        assert create_token("owner@example.com", scope.value, scope) == 0
+        tokens[scope] = {"Authorization": f"Bearer {capsys.readouterr().out.strip()}"}
+    anonymous = TestClient(app)
+    export = "/api/scout/runs/export"
+    assert anonymous.get(export).status_code == 401
+    for headers in tokens.values():
+        assert anonymous.get(export, headers=headers).status_code == 200
+    limited = tokens[TokenScope.SCOUT_READ]
+    for path in ("/api/auth/me", "/api/scout", "/api/scout/runs", "/api/resumes"):
+        assert anonymous.get(path, headers=limited).status_code == 403, path
+    assert anonymous.post("/api/scout/runs", headers=limited).status_code == 403
+    intake = {"company": "Acme", "role_title": "Engineer"}
+    refused = anonymous.post("/api/intake/applications", json=intake, headers=limited)
+    assert refused.status_code == 403

@@ -5,6 +5,8 @@ profile's list (docs/scout_spec.md)."""
 
 import importlib.util
 import json
+import threading
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -27,13 +29,16 @@ from app.models import (
     PostingLevel,
     ProfileCompany,
     ProfileCompanyOrigin,
+    ProfileTerm,
     ScoutRun,
     ScoutSettings,
     User,
     utcnow,
 )
 from app.profiles import default_profile
-from app.scout.engine import CompanyStages, run_companies, states_named
+from app.scout import engine
+from app.scout.engine import JUDGED_AT_ONCE, CompanyStages, run_companies, states_named
+from app.scout.judgment_memory import Memory, text_key
 from app.scout.limits import (
     OLD_TITLE_PHRASES,
     default_limits,
@@ -82,6 +87,18 @@ def _job(db, user, profile, token, title, *, text=LARAVEL, read=True, **changes)
     add_to_profile(db, user.id, profile.id, job.company_id, ProfileCompanyOrigin.LEAD)
     db.flush()
     return job
+
+
+@pytest.fixture(autouse=True)
+def one_at_a_time(monkeypatch):
+    """Postings go to the judge one at a time, so a test can check the order they went in."""
+    monkeypatch.setattr(engine, "JUDGED_AT_ONCE", 1)
+
+
+@pytest.fixture
+def six_at_once(one_at_a_time, monkeypatch):
+    """As a real run does it."""
+    monkeypatch.setattr(engine, "JUDGED_AT_ONCE", JUDGED_AT_ONCE)
 
 
 def _payload(**changes):
@@ -776,6 +793,8 @@ def test_a_stack_rule_is_strict_and_plain_titles_need_no_stack_rule(client, sess
         assert judge.calls == []
 
 
+GO_JOB = "Requirements\n- Go services on Kubernetes and Docker\n" + "We run software. " * 20
+JAVA_JOB = "Requirements\n- Java and Spring, some Docker\n" + "We run software. " * 20
 PHARMA = (
     "Own the brand plan for a diabetes medicine, work with sales, market access and agencies, "
     "and take promotional pieces through medical, legal and regulatory review. "
@@ -871,13 +890,13 @@ def test_the_work_boundary_keeps_a_vague_brief_inside_the_profiles_work(client, 
         assert len(work.calls) == 2
         assert work.calls[1]["fact_sheet"].startswith("## Skills")
 
-        # With a Must use list, the boundary's titles don't gate, but the judge still reads it.
+        # With a Must use list, a title must fit the boundary's titles or name the stack.
         judge = BriefJudge()
         laravel = _payload(**{**changed, "must_have": ["Laravel"]})
         run_companies(db, user.id, profile.id, laravel, _work_stages(judge, work), TODAY)
         assert [page["title"] for page in judge.calls] == ["PHP Developer"]
         assert judge.briefs[0]["work"] == "Pharmaceutical brand marketing and pharma sales"
-        assert judge.briefs[0]["title_families"] == []
+        assert judge.briefs[0]["title_families"] == ["brand manager", "sales representative"]
 
 
 def test_an_edited_work_line_is_kept_and_a_failed_read_uses_the_last(client, session_factory):
@@ -933,9 +952,12 @@ def test_the_work_line_is_part_of_the_brief():
     assert brief_key(_payload(work="")) == brief_key(_payload())
     boundary = _payload(must_have=[], work="Pharma", boundary_titles=["brand manager"])
     assert brief_key(boundary) != brief_key({**boundary, "boundary_titles": ["sales manager"]})
-    # With a Must use list, the boundary's titles aren't searched under, so they don't count.
+    # With a Must use list too, since the title is checked in every run.
     strict = {**boundary, "must_have": ["Laravel"]}
-    assert brief_key(strict) == brief_key({**strict, "boundary_titles": ["sales manager"]})
+    assert brief_key(strict) != brief_key({**strict, "boundary_titles": ["sales manager"]})
+    # Picked titles win, so then the boundary's don't count.
+    picked = {**boundary, "title_families": ["brand lead"]}
+    assert brief_key(picked) == brief_key({**picked, "boundary_titles": ["sales manager"]})
 
 
 def test_a_typed_title_phrase_gates_and_ranks_titles(client, session_factory):
@@ -947,7 +969,7 @@ def test_a_typed_title_phrase_gates_and_ranks_titles(client, session_factory):
         _job(db, user, profile, "hooli", "Clinical Systemsx Lead", text=OTHER)
         db.commit()
 
-        # No stack rule: only a title with the exact phrase, in any case, reaches the judge.
+        # No stack rule: only a title with the phrase's words, in any case, reaches the judge.
         judge = Judge()
         payload = _payload(must_have=[], title_families=["Clinical systems"])
         run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
@@ -1025,7 +1047,208 @@ def test_levels_are_flexible_by_one_rung_and_learned_from_wrong_level(client, se
         assert memory.levels == frozenset({PostingLevel.STAFF})
 
 
-def test_the_judge_is_told_which_postings_are_in_a_major_metro(client, session_factory):
+def test_a_stack_brief_checks_titles_too(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Battery Engineer")
+        _job(db, user, profile, "globex", "PHP Developer")
+        _job(db, user, profile, "initech", "Senior Full-Stack Developer")
+        db.commit()
+        judge = Judge()
+        payload = _payload(must_have=["Laravel"], title_families=["full stack engineer"])
+        result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+        # Every text requires Laravel; one title is neither the work nor the stack.
+        assert {page["title"] for page in judge.calls} == {
+            "PHP Developer",
+            "Senior Full-Stack Developer",
+        }
+        assert result.funnel.left_out == {"title": 1}
+
+
+def test_a_wide_net_ranks_the_stack_but_leaves_nothing_out_for_it(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Software Engineer", text=OTHER)
+        _job(db, user, profile, "globex", "Senior Software Engineer")
+        _job(db, user, profile, "initech", "Account Executive")
+        # Not on the profile's list, and only the title words bring it in.
+        elsewhere = _job(db, user, profile, "hooli", "Full-Stack Developer", text=OTHER)
+        db.delete(db.get(ProfileCompany, (profile.id, elsewhere.company_id)))
+        db.commit()
+        titles = ["software engineer", "full stack engineer"]
+
+        def judge(payload):
+            briefs.append(payload["brief"])
+            order.append(payload["posting"]["title"])
+            answer = Judge()(payload)
+            # It would do the work, but not in the stack.
+            answer["judgment"].update(keep=True, fit="stretch", stack_ok=False)
+            return answer
+
+        briefs, order = [], []
+        payload = _payload(must_have=["Laravel"], title_families=titles, fit_mode="wide")
+        result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+        assert order[0] == "Senior Software Engineer"
+        assert set(order) == {
+            "Senior Software Engineer",
+            "Software Engineer",
+            "Full-Stack Developer",
+        }
+        assert {lead.title for lead in result.leads} == set(order)
+        assert (briefs[0]["must_have"], briefs[0]["prefers"]) == ([], ["Laravel"])
+        assert "prefers Laravel" in " ".join(step.detail for step in result.steps)
+        _adds_up(result.funnel)
+
+        # The same search under Balanced requires it, in the gate and after the judge.
+        briefs, order = [], []
+        balanced = {**payload, "fit_mode": "balanced"}
+        result = run_companies(db, user.id, profile.id, balanced, _stages(judge), TODAY)
+        assert order == ["Senior Software Engineer"]
+        assert result.leads == []
+        assert result.funnel.turned_down == {"stack": 1}
+
+
+SHEET = """# Facts
+
+## Skills status
+
+| Skill | Status |
+| --- | --- |
+| {claimable} | Claimable |
+| Java, Salesforce | Never claim |
+"""
+
+
+def test_a_wide_net_with_no_list_ranks_by_the_persons_own_fact_sheet(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Software Engineer", text=JAVA_JOB)
+        _job(db, user, profile, "globex", "Software Engineer, Tools", text=GO_JOB)
+        # A title naming a skill they claim gets in without being a title searched under.
+        _job(db, user, profile, "initech", "Kubernetes Administrator", text=GO_JOB)
+        _job(db, user, profile, "hooli", "Account Executive", text=GO_JOB)
+        db.commit()
+
+        def order(**changes):
+            judge = BriefJudge()
+            payload = _payload(
+                **{
+                    "description": "Any engineering work",
+                    "must_have": [],
+                    "title_families": ["software engineer"],
+                    "fit_mode": "wide",
+                    **changes,
+                }
+            )
+            result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+            notes = " ".join(step.detail for step in result.steps)
+            return [page["title"] for page in judge.calls], notes, judge.briefs[0]
+
+        sheet = SHEET.format(claimable="Go, Kubernetes, Docker")
+        titles, notes, brief = order(fact_sheet=sheet)
+        assert set(titles[:2]) == {"Software Engineer, Tools", "Kubernetes Administrator"}
+        assert titles[2:] == ["Software Engineer"]
+        assert "prefers your fact sheet's skills (Go, Kubernetes, Docker)" in notes
+        # The judge reads the fact sheet itself, so the skills aren't sent as a preference.
+        assert (brief["must_have"], brief["prefers"]) == ([], [])
+
+        # A different person's sheet ranks the same jobs the other way round.
+        titles, _, _ = order(fact_sheet=SHEET.format(claimable="Java, Spring"))
+        assert titles[0] == "Software Engineer"
+
+        # Nothing is assumed about someone with no fact sheet, and a typed list wins over one.
+        titles, notes, _ = order(fact_sheet="")
+        assert "no stack rule" in notes
+        assert set(titles) == {"Software Engineer", "Software Engineer, Tools"}
+        _, notes, _ = order(fact_sheet=sheet, must_have=["Java"], description="Typed")
+        assert "prefers Java" in notes
+        # Balanced requires only what was asked for, never the whole fact sheet.
+        _, notes, _ = order(fact_sheet=sheet, fit_mode="balanced")
+        assert "no stack rule" in notes
+
+
+def test_fact_sheet_skills_come_from_any_field(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        profile.software_skills = False
+        db.add(ProfileTerm(profile_id=profile.id, name="Veeva CRM", aliases=["Veeva"]))
+        _job(db, user, profile, "acme", "Brand Manager", text=PHARMA)
+        _job(db, user, profile, "globex", "Brand Manager, Diabetes", text=PHARMA + "\nVeeva daily.")
+        db.commit()
+        judge = Judge()
+        payload = _payload(
+            description="Brand marketing",
+            must_have=[],
+            title_families=["brand manager"],
+            fit_mode="wide",
+            fact_sheet=SHEET.format(claimable="Veeva CRM"),
+        )
+        run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+        assert [page["title"] for page in judge.calls] == [
+            "Brand Manager, Diabetes",
+            "Brand Manager",
+        ]
+
+
+def test_code_settles_the_place_when_they_would_move_there(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Laravel Engineer", location="Frisco, TX")
+        _job(
+            db,
+            user,
+            profile,
+            "globex",
+            "Laravel Developer",
+            location="Denver, CO",
+            work_mode="hybrid",
+        )
+        _job(db, user, profile, "initech", "Laravel Architect", location="Ada, OK")
+        _job(
+            db,
+            user,
+            profile,
+            "hooli",
+            "Laravel Programmer",
+            location="Austin, TX",
+            work_mode="remote",
+        )
+        db.commit()
+
+        def judge(payload):
+            answer = Judge()(payload)
+            answer["judgment"].update(
+                location_ok=False, us_hireable=hireable, reason="Not a place they'd live."
+            )
+            return answer
+
+        hireable = "yes"
+
+        def kept(**changes):
+            payload = _payload(location="usa", **changes)
+            result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+            db.rollback()
+            return {lead.title for lead in result.leads}, result.funnel.turned_down
+
+        # The judge says no to every place. Code overrules it only where it knows better: not
+        # for a small town, nor a remote job, which can still limit who it hires.
+        assert kept(relocation="metro") == (
+            {"Laravel Engineer", "Laravel Developer"},
+            {"place": 2},
+        )
+        assert kept(relocation="none") == (set(), {"place": 4})
+        assert kept(relocation="anywhere") == (
+            {"Laravel Engineer", "Laravel Developer", "Laravel Architect"},
+            {"place": 1},
+        )
+        # Someone who wants only remote work wouldn't take the office job there.
+        assert kept(relocation="metro", work_modes=["remote"])[0] == set()
+        # Nor does code overrule a posting that can't hire them wherever they live.
+        hireable = "no"
+        assert kept(relocation="anywhere", description="Laravel, afresh") == (set(), {"place": 4})
+
+
+def test_the_judge_is_told_which_places_code_settled(client, session_factory):
     with session_factory() as db:
         user, profile = _owner(db)
         _job(db, user, profile, "acme", "Laravel Engineer", location="Orlando, FL")
@@ -1040,8 +1263,8 @@ def test_the_judge_is_told_which_postings_are_in_a_major_metro(client, session_f
             _stages(judge),
             TODAY,
         )
-        metro = {page["title"]: page["major_metro"] for page in judge.calls}
-        assert metro == {"Laravel Engineer": True, "Laravel Developer": False}
+        settled = {page["title"]: page["place_settled"] for page in judge.calls}
+        assert settled == {"Laravel Engineer": True, "Laravel Developer": False}
 
 
 def test_the_judge_reads_the_facts_and_code_holds_the_rules(client, session_factory):
@@ -1811,3 +2034,323 @@ def test_the_stack_and_levels_are_part_of_the_brief():
     assert brief_key(_payload(must_have=["Django"])) != brief_key(_payload())
     assert brief_key(_payload(levels=["senior"])) != brief_key(_payload())
     assert brief_key(_payload(rule_out=["Java"])) != brief_key(_payload())
+    # A preferred stack is part of it too.
+    wide = _payload(fit_mode="wide", must_have=["Laravel"])
+    assert brief_key(wide) != brief_key({**wide, "must_have": ["Django"]})
+
+
+def _adds_up(funnel):
+    """Every job is counted once at each stage, so a count can't quietly go missing."""
+    assert funnel.scanned == (
+        sum(funnel.left_out.values()) + sum(funnel.remembered.values()) + funnel.queued
+    )
+    assert funnel.queued == (
+        funnel.closed + funnel.repeats + funnel.failed + funnel.judged + funnel.unread
+    )
+    assert funnel.judged == sum(funnel.turned_down.values()) + funnel.kept
+
+
+def test_a_run_counts_where_every_job_went(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        for token, title in (
+            ("acme", "Laravel Engineer"),
+            ("globex", "Laravel Place"),
+            ("initech", "Laravel Stack"),
+            ("hooli", "Laravel Level"),
+            ("umbrella", "Laravel Work"),
+            ("stark", "Laravel Verify"),
+            ("wayne", "Laravel Unverified"),
+            ("wonka", "Laravel Agency"),
+            ("cyberdyne", "Laravel Broken"),
+        ):
+            _job(db, user, profile, token, title)
+        _job(db, user, profile, "oscorp", "Laravel Abroad", location="Berlin, Germany")
+        _job(db, user, profile, "tyrell", "Laravel Old", posted_on=TODAY - timedelta(days=40))
+        db.commit()
+        changes = {
+            "Laravel Place": {"location_ok": False},
+            "Laravel Stack": {"stack_ok": False},
+            "Laravel Level": {"posting_level": "intern"},
+            "Laravel Work": {"keep": False, "fit": "none"},
+            "Laravel Agency": {"agency": "Robert Half"},
+        }
+
+        def screen(payload):
+            title = payload["posting"]["title"]
+            if title == "Laravel Broken":
+                raise TailorUnavailable("The judge is down.")
+            answer = Judge()(payload)
+            answer["judgment"].update(changes.get(title, {}))
+            return answer
+
+        def verify(payload):
+            title = payload["posting"]["title"]
+            if title == "Laravel Unverified":
+                raise TailorUnavailable("The judge is down.")
+            answer = screen(payload)
+            if title == "Laravel Verify":
+                answer["judgment"].update(location_ok=False)
+            return answer
+
+        stages = CompanyStages(
+            judge=screen,
+            verify=verify,
+            same_company=lambda payload: {"cost_usd": 0.0, "answers": []},
+        )
+        payload = _payload(agency_mode="skip", posted_within_days=14)
+        funnel = run_companies(db, user.id, profile.id, payload, stages, TODAY).funnel
+        assert funnel.left_out == {"abroad": 1, "old": 1}
+        assert (funnel.scanned, funnel.queued, funnel.failed, funnel.judged) == (11, 9, 1, 8)
+        # Turned down by the second look counts as verify, whatever its reason.
+        assert funnel.turned_down == {
+            "place": 1,
+            "stack": 1,
+            "level": 1,
+            "work": 1,
+            "verify": 1,
+            "unverified": 1,
+            "agency": 1,
+        }
+        assert (funnel.kept, funnel.unread) == (1, 0)
+        _adds_up(funnel)
+
+        # The next run remembers the verdicts, and judges only what has none.
+        again = run_companies(db, user.id, profile.id, payload, stages, TODAY).funnel
+        assert again.remembered.get("judged", 0) >= 5
+        _adds_up(again)
+
+
+def test_a_run_counts_what_it_left_unread(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        for index in range(6):
+            _job(db, user, profile, f"co{index}", f"Laravel Engineer {index}")
+        db.commit()
+        limits = {**_payload()["limits"], "max_pages": 2}
+        result = run_companies(db, user.id, profile.id, _payload(limits=limits), _stages(), TODAY)
+        assert (result.stop_code, result.funnel.judged, result.funnel.unread) == ("max_pages", 2, 4)
+        _adds_up(result.funnel)
+
+        def down(payload):
+            raise TailorUnavailable("The judge is down.")
+
+        result = run_companies(db, user.id, profile.id, _payload(), _stages(down), TODAY)
+        # Three failures in a row stop the run, with one of the four left.
+        assert (result.stop_code, result.funnel.failed, result.funnel.unread) == (
+            "model_error",
+            3,
+            1,
+        )
+        _adds_up(result.funnel)
+
+
+class SlowJudge(Judge):
+    """A judge that takes a moment, and keeps count of the postings it has at once."""
+
+    def __init__(self, seconds=0.03):
+        super().__init__()
+        self.seconds = seconds
+        self.lock = threading.Lock()
+        self.now = []
+        self.together = []
+
+    def __call__(self, payload):
+        posting = payload["posting"]
+        with self.lock:
+            self.now.append(posting)
+            self.together.append([(item["company"], item["title"]) for item in self.now])
+        time.sleep(self.seconds)
+        with self.lock:
+            self.now.remove(posting)
+            return super().__call__(payload)
+
+
+def _many(db, user, profile, count, **changes):
+    for index in range(count):
+        _job(db, user, profile, f"co{index}", f"Laravel Engineer {index}", **changes)
+    db.commit()
+
+
+def test_six_postings_are_judged_at_once_after_the_first(client, session_factory, six_at_once):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 14)
+        judge = SlowJudge()
+        result = run_companies(db, user.id, profile.id, _payload(), _stages(judge), TODAY)
+        sizes = [len(names) for names in judge.together]
+        # The first goes alone, so the rest find the fact sheet in the prompt cache.
+        assert sizes[:2] == [1, 1]
+        assert max(sizes) == JUDGED_AT_ONCE == 6
+        assert (len(result.leads), result.stop_code) == (14, "finished")
+        assert result.cost_usd == pytest.approx(14 * 0.002)
+        # Every verdict was saved, though the answers came back on other threads.
+        assert len(db.scalars(select(JobJudgment)).all()) == 14
+        _adds_up(result.funnel)
+
+
+def test_leads_already_out_when_the_target_is_reached_still_count(
+    client, session_factory, six_at_once
+):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 20)
+        limits = {**_payload()["limits"], "target_leads": 2}
+        result = run_companies(
+            db, user.id, profile.id, _payload(limits=limits), _stages(SlowJudge()), TODAY
+        )
+        assert result.stop_code == "target_reached"
+        assert 2 <= len(result.leads) <= 2 + JUDGED_AT_ONCE - 1
+        _adds_up(result.funnel)
+
+
+def test_two_listings_of_one_job_are_never_judged_together(client, session_factory, six_at_once):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "first", "Laravel Engineer")
+        for number, place in enumerate(("Austin, TX", "Denver, CO", "Boston, MA")):
+            record_listing(
+                db,
+                CatalogListing(
+                    source="greenhouse",
+                    url=f"https://job-boards.greenhouse.io/acme/jobs/{number + 1}",
+                    company="Acme",
+                    title="Laravel Developer",
+                    text=LARAVEL,
+                    location=place,
+                ),
+            )
+        db.commit()
+        assert len(db.scalars(select(CatalogJob)).all()) == 4
+
+        class No(SlowJudge):
+            def __call__(self, payload):
+                answer = super().__call__(payload)
+                answer["judgment"].update(keep=False, fit="none")
+                return answer
+
+        judge = No()
+        result = run_companies(db, user.id, profile.id, _payload(), _stages(judge), TODAY)
+        assert all(len(set(names)) == len(names) for names in judge.together)
+        # Its first no answers for the other two.
+        assert (result.funnel.judged, result.funnel.repeats) == (2, 2)
+        _adds_up(result.funnel)
+
+
+def test_postings_out_together_never_pass_the_ceiling_or_the_check_limit(
+    client, session_factory, six_at_once
+):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 20)
+
+        def verify(payload):
+            return {**Judge()(payload), "cost_usd": 0.02}
+
+        stages = CompanyStages(
+            judge=SlowJudge(),
+            verify=verify,
+            same_company=lambda payload: {"cost_usd": 0.0, "answers": []},
+        )
+        payload = _payload(budget_usd=0.1)
+        result = run_companies(db, user.id, profile.id, payload, stages, TODAY)
+        # Four postings at 2.2 cents fit under ten cents, and a fifth wouldn't.
+        assert (result.stop_code, len(result.leads)) == ("budget", 4)
+        assert result.cost_usd <= 0.1
+        _adds_up(result.funnel)
+
+        limits = {**_payload()["limits"], "max_pages": 7}
+        result = run_companies(
+            db, user.id, profile.id, _payload(limits=limits), _stages(SlowJudge()), TODAY
+        )
+        assert (result.stop_code, result.pages) == ("max_pages", 7)
+        _adds_up(result.funnel)
+
+
+def test_a_moments_outage_doesnt_end_a_run_but_a_lasting_one_does(
+    client, session_factory, six_at_once
+):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 40)
+
+        class Flaky(SlowJudge):
+            def __init__(self, broken):
+                super().__init__()
+                self.broken = broken
+                self.asked = 0
+
+            def __call__(self, payload):
+                with self.lock:
+                    self.asked += 1
+                    asked = self.asked
+                if asked in self.broken:
+                    time.sleep(self.seconds)
+                    raise TailorUnavailable("The judge is down.")
+                return super().__call__(payload)
+
+        limits = {**_payload()["limits"], "max_pages": 12, "target_leads": 60}
+        # Six postings out together fail together: one failure, not six in a row.
+        judge = Flaky(range(2, 8))
+        result = run_companies(
+            db, user.id, profile.id, _payload(limits=limits), _stages(judge), TODAY
+        )
+        assert (result.stop_code, result.funnel.failed) == ("max_pages", 6)
+        _adds_up(result.funnel)
+
+        judge = Flaky(range(2, 100))
+        result = run_companies(db, user.id, profile.id, _payload(), _stages(judge), TODAY)
+        assert result.stop_code == "model_error"
+        assert result.funnel.judged == 1
+        assert result.funnel.unread > 0
+        _adds_up(result.funnel)
+
+
+def test_jobs_never_judged_go_before_ones_turned_down_under_other_settings(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Laravel Engineer", posted_on=TODAY)
+        db.commit()
+
+        def no(payload):
+            answer = Judge()(payload)
+            answer["judgment"].update(keep=False, fit="none")
+            return answer
+
+        def titles(description, judge=None):
+            judge = judge or Judge()
+            payload = _payload(must_have=["Laravel"], description=description)
+            result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+            notes = " ".join(step.detail for step in result.steps)
+            return [page["title"] for page in getattr(judge, "calls", [])], notes
+
+        titles("First idea", no)
+        # Newest first would put the rejected job ahead of this older one.
+        _job(db, user, profile, "globex", "Laravel Developer", posted_on=TODAY - timedelta(days=9))
+        db.commit()
+        order, notes = titles("Second idea")
+        assert order == ["Laravel Developer", "Laravel Engineer"]
+        assert "1 turned down before, under other settings, go last." in notes
+
+        # Kept the last time it was judged, so it's no longer one that was turned down.
+        order, notes = titles("Third idea")
+        assert order == ["Laravel Engineer", "Laravel Developer"]
+        assert "go last" not in notes
+
+
+def test_a_changed_posting_counts_as_never_judged(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        job = _job(db, user, profile, "acme", "Laravel Engineer")
+        memory = Memory(verdicts={}, other_rejections={job.id: text_key(job)})
+        assert memory.turned_down_before(job)
+        job.text = job.text + " Now with a new team."
+        assert not memory.turned_down_before(job)
+
+
+def test_an_empty_run_still_has_counts(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        db.commit()
+        funnel = run_companies(db, user.id, profile.id, _payload(), _stages(), TODAY).funnel
+        assert (funnel.scanned, funnel.queued, funnel.kept) == (0, 0, 0)

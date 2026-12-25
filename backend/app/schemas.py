@@ -1547,6 +1547,9 @@ class ScoutOut(BaseModel):
     description_max_length: int
     # The posting parser's technology names, offered for Must use and Rule out.
     technology_names: list[str] = Field(default_factory=list)
+    # Skills the active profile's fact sheet says can be claimed. Wide net ranks by them when
+    # must_have is empty.
+    fact_sheet_skills: list[str] = Field(default_factory=list)
     settings: ScoutSettingsOut
     # What this user's finished runs cost, by engine, measured.
     history: dict[str, "ScoutEngineHistory"] = Field(default_factory=dict)
@@ -1602,8 +1605,37 @@ class ScoutStep(BaseModel):
     """One thing the agent did. request is the model request it was part of, from 1."""
 
     kind: Literal["note", "search", "results", "fetch", "lead", "skipped", "error", "stop"]
-    detail: str = Field(max_length=500)
+    detail: str = Field(max_length=1_000)
     request: int = 0
+
+
+class ScoutFunnel(BaseModel):
+    """Where a run's jobs went, as counts.
+
+    scanned = left_out + remembered + queued, and
+    queued = closed + repeats + failed + judged + unread, and judged = turned_down + kept.
+    """
+
+    # Open catalog jobs that could match, before the code gate.
+    scanned: int = 0
+    # By gate rule: the keys of app.scout.engine._LEFT_OUT, and unlinked for a job with no link.
+    left_out: dict[str, int] = Field(default_factory=dict)
+    # Left out by what earlier verdicts taught: judged, twin, place or word.
+    remembered: dict[str, int] = Field(default_factory=dict)
+    queued: int = 0
+    # Queued jobs whose own board had closed them by the time it was read again.
+    closed: int = 0
+    # Queued jobs that were the same job as one turned down earlier in the run.
+    repeats: int = 0
+    # Queued jobs the judge couldn't answer for.
+    failed: int = 0
+    judged: int = 0
+    # Why judged jobs weren't kept: place, stack, level or work when the screen said no, verify
+    # when only the second look did, unverified when there was no second look, or agency.
+    turned_down: dict[str, int] = Field(default_factory=dict)
+    kept: int = 0
+    # Queued jobs the run stopped before reaching.
+    unread: int = 0
 
 
 class ScoutRunOut(BaseModel):
@@ -1624,9 +1656,18 @@ class ScoutRunOut(BaseModel):
     stop_message: str | None
     leads: list[ScoutLeadOut]
     steps: list[ScoutStep]
+    # The settings the run used, copied when it was queued.
+    settings: dict[str, Any]
+    funnel: ScoutFunnel | None = None
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+
+
+class ScoutRunExport(ScoutRunOut):
+    """A run with the profile it was for, or None when that profile was deleted."""
+
+    profile_id: uuid.UUID | None
 
 
 class ScoutServiceUsage(BaseModel):
@@ -1713,6 +1754,7 @@ class ScoutServiceResult(BaseModel):
     steps: list[ScoutStep] = Field(default_factory=list, max_length=500)
     cost_breakdown: dict[str, float] = Field(default_factory=dict)
     request_costs: list[dict[str, Any]] = Field(default_factory=list, max_length=300)
+    funnel: ScoutFunnel | None = None
 
 
 class ReportLimitOut(BaseModel):

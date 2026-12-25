@@ -92,6 +92,12 @@ def brief_key(payload: dict[str, Any]) -> str:
     # check them, so they never carry over.
     spec = spec_from_payload(payload)
     parts["must_have"] = list(spec.must_have)
+    if spec.prefers:
+        parts["prefers"] = list(spec.prefers)
+    # Code settles the place of jobs these briefs would move for, so verdicts from when the judge
+    # did, and got some wrong, don't carry over.
+    if parts.get("relocation"):
+        parts["place"] = "settled in code"
     parts["rule_out"] = list(spec.rule_out)
     parts["levels"] = sorted(level.value for level in spec.levels)
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
@@ -143,12 +149,15 @@ class Memory:
     words: set[str] = field(default_factory=set)
     # Levels the user keeps turning down as the wrong level. The code gate leaves them out.
     levels: frozenset[PostingLevel] = frozenset()
+    # Jobs whose latest verdict, under any other brief, was no, with the text it was about.
+    other_rejections: dict[uuid.UUID, str] = field(default_factory=dict)
     counts: Counter[str] = field(default_factory=Counter)
     skipped_places: Counter[str] = field(default_factory=Counter)
     skipped_words: Counter[str] = field(default_factory=Counter)
 
-    def skip(self, job: CatalogJob) -> bool:
-        """Whether to leave this job out without asking the judge. Counts why."""
+    def skip(self, job: CatalogJob, place_settled: bool = False) -> bool:
+        """Whether to leave this job out without asking the judge. Counts why. A place code has
+        settled is never left out for what was learned about it."""
         verdict = self.verdicts.get(job.id)
         if verdict is not None and verdict.text_key == text_key(job):
             self.counts["judged"] += 1
@@ -161,6 +170,7 @@ class Memory:
         named = places(job.location)
         if (
             named
+            and not place_settled
             and not _REMOTE.search(job.location or "")
             and all(place in self.places for place in named)
         ):
@@ -173,6 +183,11 @@ class Memory:
             self.skipped_words.update(hits)
             return True
         return False
+
+    def turned_down_before(self, job: CatalogJob) -> bool:
+        """Whether this posting, unchanged, was last turned down under other settings."""
+        rejected = self.other_rejections.get(job.id)
+        return rejected is not None and rejected == text_key(job)
 
     def reset_counts(self) -> None:
         """Forget what was counted, before the catalog is scanned again in the same run."""
@@ -330,6 +345,16 @@ def load_memory(
         if count >= WORD_REJECTIONS and not word_yes[word] and word not in (protected or set())
     }
     memory.levels = _learned_levels(db, profile_id)
+    for other in db.scalars(
+        select(JobJudgment)
+        .where(JobJudgment.profile_id == profile_id, JobJudgment.brief_key != key)
+        .order_by(JobJudgment.judged_at, JobJudgment.id)
+    ):
+        # The latest verdict on a job replaces its earlier ones.
+        if _rejected(other):
+            memory.other_rejections[other.catalog_job_id] = other.text_key
+        else:
+            memory.other_rejections.pop(other.catalog_job_id, None)
     return memory
 
 

@@ -1,9 +1,10 @@
 """What a Scout brief asks of a job, and the code gate that checks it, with no model call.
 
 The stack is strict: a brief that names a framework only gets jobs that name it in the title or
-outside a nice-to-have section, and the judge confirms the job's own work uses it. Level and
-place are flexible within fixed rules: one level either side of what's wanted is a stretch, and
-location keeps its own rules (see app.scout.filters).
+outside a nice-to-have section, and the judge confirms the job's own work uses it. Under Wide net
+it's a preference instead, which ranks jobs and leaves none out. Titles are checked either way.
+Level and place are flexible within fixed rules: one level either side of what's wanted is a
+stretch, and location keeps its own rules (see app.scout.filters).
 
 A brief's technologies come from its "Must use" and "Rule out" settings. When those were never
 saved, they're read from the description by the posting parser's own list of technologies.
@@ -39,6 +40,30 @@ _IMPLIED: dict[str, tuple[str, ...]] = {
     "Rails": ("Hotwire", "Sidekiq"),
     "Vue": ("Nuxt", "Pinia", "Vuex"),
 }
+# A job titled for a framework's language is worth reading for the framework: most Laravel jobs
+# are titled "PHP Developer".
+_LANGUAGE = {
+    "Laravel": "PHP",
+    "Symfony": "PHP",
+    "Django": "Python",
+    "Flask": "Python",
+    "FastAPI": "Python",
+    "Rails": "Ruby",
+    "Spring": "Java",
+}
+# Titles are compared word by word, with the spellings of one job read as the same words.
+_SPLIT_WORD = re.compile(r"\b(full|back|front)[\s-]*(stack|end)\b", re.I)
+_TITLE_WORD = re.compile(r"[^\W_]+[+#]*")
+_SAME_WORD = {
+    "developer": "engineer",
+    "developers": "engineer",
+    "engineers": "engineer",
+    "programmer": "engineer",
+    "programmers": "engineer",
+}
+# Left out of a search title, since levels have their own rule. Only words that are never part
+# of the job itself: "staff accountant" and "assistant principal" keep theirs.
+_LEVEL_WORDS = frozenset({"senior", "sr", "junior", "jr"})
 _NEGATION = re.compile(
     r"\b(?:no|not|without|avoid(?:ing)?|except|exclud(?:e|ing)|never)\b[\s:]+([^.,;:!?\n()]{1,40})",
     re.I,
@@ -138,15 +163,29 @@ class MatchSpec:
     must_have: tuple[str, ...]
     rule_out: tuple[str, ...]
     levels: frozenset[PostingLevel]
+    # The Must use list under Wide net, where it ranks jobs instead of leaving them out.
+    # must_have is empty then.
+    prefers: tuple[str, ...] = ()
+
+    @property
+    def stack(self) -> tuple[str, ...]:
+        """The technologies the brief names, required or preferred."""
+        return self.must_have or self.prefers
 
     @property
     def stack_terms(self) -> list[str]:
-        """The Must use names and the names that imply them, for searching text."""
+        """The brief's technologies and the names that imply them, for searching text."""
         terms: list[str] = []
-        for name in self.must_have:
+        for name in self.stack:
             terms.append(name)
             terms.extend(_IMPLIED.get(name, ()))
         return list(dict.fromkeys(terms))
+
+    @property
+    def title_terms(self) -> list[str]:
+        """The names that let a title through by themselves: stack_terms and their languages."""
+        languages = [_LANGUAGE[name] for name in self.stack if name in _LANGUAGE]
+        return list(dict.fromkeys([*self.stack_terms, *languages]))
 
     @property
     def strict(self) -> bool:
@@ -160,17 +199,49 @@ class MatchSpec:
 
 
 def search_titles(payload: dict[str, Any]) -> list[str]:
-    """The title phrases a run searches under: the ones picked, else, with no Must use list, the
-    titles of the profile's work boundary (app.scout.work)."""
-    picked = list(payload.get("title_families") or [])
-    if picked or spec_from_payload(payload).strict:
-        return picked
-    return list(payload.get("boundary_titles") or [])
+    """The titles a run searches under: the ones picked, else the titles of the profile's work
+    boundary (app.scout.work)."""
+    return list(payload.get("title_families") or payload.get("boundary_titles") or [])
+
+
+def title_words(title: str) -> frozenset[str]:
+    """A title's words, with one job's spellings read alike: "Full-Stack Developer" and
+    "fullstack engineer" are the same two words."""
+    joined = _SPLIT_WORD.sub(lambda match: match.group(1) + match.group(2), title.lower())
+    return frozenset(_SAME_WORD.get(word, word) for word in _TITLE_WORD.findall(joined))
+
+
+def search_words(phrase: str) -> frozenset[str]:
+    """The words of a search title a job's title must hold, in any order."""
+    words = title_words(phrase)
+    return words - _LEVEL_WORDS or words
+
+
+def title_names_stack(spec: MatchSpec, title: str) -> bool:
+    """Whether a title names one of the brief's technologies, or the language of one."""
+    return any(technology_in_text(name, title) for name in spec.title_terms)
+
+
+def title_likes(phrase: str) -> list[list[str]]:
+    """SQL LIKE patterns that let through every title search_words would: a title must match
+    one pattern of each list. They let more through, so the title rule still decides."""
+    spellings: dict[str, list[str]] = {}
+    for spelling, word in _SAME_WORD.items():
+        spellings.setdefault(word, [word]).append(spelling)
+    likes = []
+    for word in sorted(search_words(phrase)):
+        split = _SPLIT_WORD.fullmatch(word)
+        if split:
+            likes.append([f"%{split.group(1)}%{split.group(2)}%"])
+        else:
+            likes.append([f"%{spelling}%" for spelling in spellings.get(word, [word])])
+    return likes
 
 
 def spec_from_payload(payload: dict[str, Any]) -> MatchSpec:
     """The run's match spec. A payload without must_have or rule_out reads them from its
-    description, as a brief saved before they existed would."""
+    description, as a brief saved before they existed would. Under Wide net the Must use list
+    is only preferred."""
     description = str(payload.get("description") or "")
     must_have = effective_must_have(payload.get("must_have"), description)
     rule_out = [
@@ -179,6 +250,8 @@ def spec_from_payload(payload: dict[str, Any]) -> MatchSpec:
         if name.lower() not in {item.lower() for item in must_have}
     ]
     levels = frozenset(PostingLevel(value) for value in clean_levels(payload.get("levels") or []))
+    if payload.get("fit_mode") == "wide":
+        return MatchSpec((), tuple(rule_out), levels, prefers=tuple(must_have))
     return MatchSpec(tuple(must_have), tuple(rule_out), levels)
 
 
@@ -256,7 +329,8 @@ def level_from_value(value: str | None) -> PostingLevel | None:
 def brief_lines(spec: MatchSpec) -> dict[str, Any]:
     """What the judge is told about the stack and levels, as payload fields."""
     return {
-        "must_have": spec.stack_terms[:40],
+        "must_have": spec.stack_terms[:40] if spec.strict else [],
+        "prefers": list(spec.prefers),
         "rule_out": list(spec.rule_out),
         "levels": sorted(level.value for level in spec.levels),
     }

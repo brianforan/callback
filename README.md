@@ -42,7 +42,7 @@ Click any job to open its drawer, which has two steps:
 
 ### Scout (feature flagged)
 
-Scout finds the jobs keyword search misses. Describe the work you want, pick what a job must use, what rules one out and the levels you want, type the job titles to search under, and start a run. Each run first reads your baselines, fact sheet and description to learn what work you do, and keeps its search inside that work, so even a vague description finds jobs in your field. The Scout page shows what it read, and you can edit it.
+Scout finds the jobs keyword search misses. Describe the work you want, pick what a job must use (or, with a wide net, would ideally use), what rules one out and the levels you want, type the job titles to search under, and start a run. Each run first reads your baselines, fact sheet and description to learn what work you do, and keeps its search inside that work, so even a vague description finds jobs in your field. The Scout page shows what it read, and you can edit it.
 
 A run searches the job boards and Callback's shared catalog of companies' own job boards, rules out in code whatever can't fit, and has Claude Haiku screen each remaining job and Claude Sonnet take a second look. A lead is kept only when both agree. Each run stops at the first limit it reaches (enough leads, postings checked, web searches, time, or a spending ceiling), all enforced in code.
 
@@ -116,6 +116,21 @@ docker compose exec api python -m app.cli set-plan --email you@example.com --pla
 ## Log applications over HTTP
 
 One request stores an application with its posting and resume. `GET /api/intake/applications` describes the fields with an example, and `POST /api/intake/applications` stores everything together, or nothing if it fails. `make token EMAIL=you@example.com` saves an API token for it to `~/.config/callback/env`.
+
+## Export Scout runs
+
+`make scout-runs` saves your last 50 Scout runs to `inbox/scout-runs.json`: each run's settings, its steps, its leads, and counts of where its jobs went. It reads the address and an API token from `~/.config/callback/scout-read.env`:
+
+```
+CALLBACK_API_URL=https://callback.example.com
+CALLBACK_API_TOKEN=the token
+```
+
+Make a token that can do nothing else:
+
+```bash
+docker compose exec api python -m app.cli create-token --email you@example.com --name scout-read --scope scout_read
+```
 
 ## Stack
 

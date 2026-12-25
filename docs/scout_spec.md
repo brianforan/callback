@@ -1,7 +1,9 @@
 # Scout: one engine, strict matching, the whole catalog
 
 Status: spec, built 2026-11-06 in one pass (chunks 1 to 4). Chunk 5 is not built. Credits
-replaced by a daily run cap, and settings moved to `app_config`, 2026-11-09 (built).
+replaced by a daily run cap, and settings moved to `app_config`, 2026-11-09 (built). Breadth and
+daily picks (chunks 6 to 10) specified 2026-12-25, chunks 6 to 8 built: where that section differs
+from the rest of this file, it describes what replaces it.
 
 Called SmartSearch until 2026-11-09, when it was renamed Scout everywhere but the database: the
 tables `smartsearch_settings`, `smartsearch_runs` and `smartsearch_briefs`, their constraint
@@ -37,7 +39,8 @@ Measured on this account's runs, 2026-11-04 to 2026-11-06:
 ## Goals
 
 1. A search that names a framework only returns jobs that use it. Strict, checked twice: code
-   first (free), then the judge.
+   first (free), then the judge. From chunk 7 this holds for Balanced and Close fits; Wide net
+   treats the stack as a preference (see "Breadth and daily picks").
 2. Level and location stay flexible, within stated rules: one level either side of what's wanted
    is a stretch, not a miss; relocation and remote rules stay as they are. Whether a place is
    a major US metro, for "open to relocating to a major metro", is decided in code from a fixed
@@ -84,6 +87,21 @@ Deriving from the description (code, no model):
 a run will use, and saving makes them explicit. The form offers the parser's technology names as
 suggestions (`technology_names` on the response).
 
+**Paste JSON** (frontend only, added 2026-12-16). The Search tab takes a pasted JSON object
+with the keys of `ScoutSettingsIn` and fills the form with it. Nothing is saved until the user
+presses Save. Keys the object leaves out keep the form's current values, and `limits` merges
+key by key. Before filling, the page checks every value against the form's own rules (enums,
+lengths, counts and limit ranges), names each value it refuses, and lists the fields that would
+change. `engine` is accepted and ignored, and any other unknown key is listed as ignored. In a
+paste, `must_have` and `rule_out` must be lists: the form can't hold `null`, which means
+"derive from the description". Prompt text is never taken from a paste: the judge's stored
+facts are shared by every user, so prompts change only in code.
+
+**Copy format** in the paste box copies a plain-text spec for another model: every key with its
+type, allowed values, ranges and meaning, the profile's known technology names, an example, and
+a request to answer with the JSON object only. The text is built from the same rules and ranges
+the paste is checked by, so the two always agree.
+
 ## A run, in order
 
 1. **Match spec** (code). `must_have` (each with its implied names: Livewire, Lumen and Filament
@@ -124,9 +142,9 @@ A job is left out, in this order, with each reason counted in the run's notes:
 | known | Already a posting, hidden, turned down, or passed on by an earlier run (unchanged). |
 | stale | Not seen in the last 30 days (`last_seen`). Board-only jobs are never closed by a feed. |
 | agency | At a company the catalog knows as an agency, when agency listings are skipped. |
-| stack | `must_have` set and none of them (or their implied names) in the title or in the text outside a nice-to-have section. A technology named only under "Nice to have", "Bonus" or "Preferred", or in a line saying it's a plus, doesn't count. |
+| stack | Balanced and Close fits only: `must_have` set and none of them (or their implied names) in the title or in the text outside a nice-to-have section. A technology named only under "Nice to have", "Bonus" or "Preferred", or in a line saying it's a plus, doesn't count. |
 | rule_out | A `rule_out` technology in the title or in a required line. |
-| title | No `must_have`: a title phrase, or with none picked, a title of the profile's work boundary (docs/skills_spec.md, Scout's work boundary). |
+| title | Every run: see "Titles" below. |
 | level | The job's level is more than one rung from every wanted level, or is intern or manager and not wanted. |
 | old, mode, abroad, far | Unchanged. |
 | not open to the US | A US location, and the catalog's stored fact says the posting can't hire in the US. |
@@ -157,10 +175,10 @@ The judgment form, in this order, so facts are settled before the verdict:
 | `us_hireable` | `yes`, `no` or `unclear`: can someone living in the US be hired, read from the posting alone. |
 | `posting_level` | The level the posting hires at, from the posting alone: one of the levels above, or `unclear`. |
 | `stack_ok` | With a Must use line: the job's own day-to-day work uses one of them. False for a nice-to-have, a list of alternatives the team doesn't use, a system to integrate with, or a past-experience example. True with no stack rule. |
-| `keep`, `fit`, `work_match`, `agency`, `reason` | As today. keep needs location_ok and stack_ok. |
+| `keep`, `fit`, `work_match`, `agency`, `reason` | As today. `keep` is about the work and the fit alone; code combines it with place, stack and level. |
 
 Code decides the level, not the model: `keep` is overruled when `posting_level` is outside the
-level rule. "Wide net" now means a wide net on the person's gaps, never on the stack or level.
+level rule. How strict a run is about the stack is in "Breadth" below.
 
 `JudgeRequest.tier` is `screen` (Haiku, effort low, the default) or `verify` (Sonnet,
 `pipeline_verify_model`, effort medium).
@@ -287,6 +305,178 @@ caps on Scout runs, briefs, tailorings, rejection analyses or company research. 
 **Admin → Users**, beside the plan, including on the admin's own account. Pages show "No daily
 limit" instead of a count for them.
 
+## Breadth and daily picks
+
+Specified 2026-12-25. Built: everything here but the daily picks.
+
+### Why
+
+Measured on the server's last 20 runs, exported 2026-12-25:
+
+- **Few leads.** The four December runs judged 366 postings and kept 5.
+- **The stack rule outranks the description.** Those descriptions said "any major stack" and
+  "dont be too tied to laravel", while the saved Must use list stayed Laravel, Python. The stack
+  rule gave 128 of the 227 different rejections, and a job naming neither never reached the gate.
+- **Titles aren't checked with a Must use list.** Any posting that mentions Python gets in: a
+  battery engineer, fraud analysts, research scientists.
+- **Runs end on time, not on work.** All four hit 10 minutes with about three quarters of their
+  queue unread. Postings are judged one at a time.
+- **Repeats.** A changed description is a new `brief_key`, so 134 of the 361 rejections repeated an
+  earlier one, matched by company and title.
+- **Place.** The judge turned down Frisco, TX as no major metro, though it's on Callback's list.
+- **New companies.** Web discovery never ran in December, since the queue was long enough. When it
+  did run, 42 of the 232 companies it found were new to the list.
+
+### Breadth
+
+`fit_mode` keeps its values and becomes the one control for how strict a run is. The form's label
+is "How strict".
+
+| Rule | Close fits | Balanced | Wide net |
+|---|---|---|---|
+| The person's gaps | Nearly everything met | Most met | Stretches kept |
+| Must use | Required, as today | Required, as today | Preferred: ranks a job higher, never leaves one out |
+| Title | Checked | Checked | Checked |
+| Rule out, level, place, agencies | As today | As today | As today |
+
+- With Wide net the judge is told `Prefers: Laravel, Python. A job without them can still fit.`
+  instead of a Must use line, and `stack_ok` never rejects.
+- **With an empty list, Wide net prefers what the person's own fact sheet says they can claim:**
+  the claimable rows of its Skills status table, read with their own vocabulary
+  (docs/skills_spec.md), so it works in any field. Nothing is assumed about someone without one.
+  A typed list replaces the fact sheet's. These skills rank jobs and let in a title that names
+  one; they aren't sent to the judge, which reads the fact sheet itself. Balanced and Close fits
+  never use them, since requiring a whole fact sheet would rule out good jobs.
+- Under Wide net the form labels the list "Preferred" and says it isn't required. With it empty,
+  the form lists the skills from the fact sheet (`fact_sheet_skills` on `GET /api/scout`).
+- Examples on the form, in Copy format and in tailor's search prompt name no technology, so they
+  don't steer anyone toward one stack.
+- Saved settings with Wide net change meaning, and nothing is migrated. The option's hint on the
+  form explains it.
+- Wide net searches the job boards for the first Must use technology and the first two titles,
+  counting "software engineer" and "senior software engineer" as one.
+  The other two search as today.
+- Rank under Wide net: names a preferred technology outside a nice-to-have (+3), exact level (+2),
+  a company on the profile's list (+1), then as today. With the fact sheet's skills it's the share
+  of the job's skills, outside a nice-to-have, that they can claim: up to +3, and no more points
+  than skills in common.
+
+### Titles
+
+The title rule applies to every run, with or without a Must use list. A title passes when either:
+
+- it holds every word of one search title, in any order. Search titles are the picked phrases, else
+  the work boundary's. Level words are ignored; "full-stack", "full stack" and "fullstack" are one
+  word, as are the spellings of backend and frontend; developer and programmer count as engineer;
+- it names a Must use technology, an implied name, or its language (PHP for Laravel), or a fact
+  sheet skill when Wide net ranks by those.
+
+Checked against the server's runs with a script, before building: exact phrases, as the gate
+compares titles now, would have lost 37 of 159 past leads ("Senior Full-Stack Engineer", "PHP
+Developer"). This rule loses 13, and leaves out 117 of December's 227 rejections. The built code
+gives the same counts.
+
+### Place
+
+For a job not marked remote (most postings don't say how they're worked), code settles the
+place, as it already does for level. When the person would relocate to a major metro and the job
+is in one, or would relocate anywhere in the US and the job names only US places, the judge is told
+the place is settled (`place_settled` on the posting) and `location_ok` is set to true. It isn't
+when the person wants only remote work, or when the judge reads that the job can't hire in the US.
+Codes that are a state and a country, as in "Berlin, DE", don't count when the city is a known one
+abroad. Briefs that would relocate get a new `brief_key`, so jobs the judge misplaced are judged
+again once.
+`keep` no longer covers place: the judge answers it for the work and the fit alone, and code
+combines it with place, stack and level. Remote jobs, and places code can't settle, stay with the
+judge.
+
+### Speed and order
+
+- Six postings are judged at once. Only model calls run in parallel; every database write stays on
+  the run's own thread, committed after each answer as today.
+- Two listings of the same job are never judged at the same time.
+- A model call starts only if the run can afford it on top of the calls already in flight. At a
+  limit nothing new starts, and calls in flight finish and count, so a run can end up to five
+  leads over its target.
+- The first posting goes alone: its answer puts the fact sheet in the model's prompt cache for the
+  rest, and says what a call really costs.
+- Three failures in a row still stop a run. Calls that were out together and failed together count
+  as one, so a moment's outage doesn't end it.
+- Jobs this profile has never been judged on go first. Jobs whose latest verdict, under another
+  brief, was no, with the same text, go after them. The run's notes say how many.
+
+### What a run records
+
+- `smartsearch_runs.funnel` (JSON, nullable): jobs scanned, left out by each gate rule, remembered
+  by each kind of memory, and queued; then, of the queued, closed, repeats of a job turned down
+  earlier in the run, failed, judged and unread; then, of the judged, turned down by reason (place,
+  stack, level, work, verify, unverified, agency) and kept. Each stage adds up to the one before
+  it. Null for a failed run and for runs from before it.
+- `ScoutRunOut` returns `funnel` and the run's saved `settings`.
+- A step's detail holds 1,000 characters (was 300, which cut off the gate's reasons).
+- `GET /api/scout/runs/export` returns the user's last 50 runs across all their profiles, each
+  with its profile's id.
+- `api_tokens.scope`: `full` (the default, and every token today) or `scout_read`, which is
+  accepted by the export route alone. `create-token --scope scout_read` makes one, and
+  `make scout-runs` saves the export to `inbox/scout-runs.json`, reading the address and token
+  from `~/.config/callback/scout-read.env`.
+
+### Daily picks
+
+Up to 12 companies a day the person hasn't been shown, each with one open job that fits. Off by
+default, turned on per profile (`smartsearch_settings.daily_picks`), premium only.
+
+**When.** The Scout worker starts it at the first poll after 09:00 UTC, an hour after the nightly
+backup, once per profile per UTC day. Briefs and the user's own runs go first. A failed one is
+not tried again that day.
+
+**What it is.** A Scout run with `kind` = `daily` (the rest are `search`), so its cost, report,
+leads, briefs and lead actions work as they do now. It doesn't count against the daily run cap.
+The one-run-at-a-time rule holds: it waits for the user's run, and the user's run waits for it.
+
+**What it looks for.** The profile's work boundary, read from its baselines, fact sheet and
+description. It runs as Wide net, with the profile's saved place, work modes, levels, Rule out and
+agency settings, and postings from the last 30 days. The judge gets the boundary's work line as
+what the person wants, so a narrow description for one search doesn't narrow the picks, and the
+brief's key stays the same from day to day.
+
+**Which companies.** Never one the profile has been shown in a pick or a lead, or that the user has
+a saved posting or an application with, or has hidden. A company that's only on the profile's list
+still counts as new: Scout put it there, and the person may never have seen it.
+
+**Steps.**
+
+1. Search the job boards for the boundary's titles, then scan the catalog, as any run does.
+2. Queue each new company's best job. If it's turned down, its second best is tried, then the
+   company is left for another day.
+3. With fewer than 36 new companies queued, search the web (at most 4 searches). The search is told
+   up to 400 companies to leave out, the latest shown and listed first, and takes a different angle
+   each day in turn: industry, product, technology, region.
+4. Screen and verify until 12 companies are kept, or 150 postings, 15 minutes or the dollar ceiling
+   is reached.
+5. Fewer than 12 is a normal answer. The page shows how many were found and why it stopped. The
+   rules are never loosened to fill the list.
+
+**Never twice.** `scout_picks` (profile, company, user, run, date; primary key profile and company)
+gets a row in the same commit as the run's leads. When two companies merge, their picks merge.
+
+**Where it shows.** A "Today's picks" group at the top of the Leads tab, one card per company with
+the usual lead actions. Earlier picks stay in the Leads list. The switch is on the Search tab.
+
+**Cost.** `smartsearch_picks_max_usd` in `app_config`: 0.50 by default, 0 to 2.00, where 0 turns
+daily picks off for everyone. Expected cost is $0.20 to $0.40 a day per profile, estimated from past
+runs' costs and to be replaced by measured ones after the first week.
+
+**Risk.** Supply. Twelve new companies a day is about 360 a month. The job boards and the web search
+have to keep adding companies, or the list gets shorter. The funnel shows it, as new companies
+queued per day.
+
+### Not in this
+
+- Suggesting search settings, such as titles or technologies to add.
+- Showing a company again when it posts a new job.
+- Email or push notices for new picks.
+
 ## Chunks
 
 1. Match spec, code gate, levels, `must_have` and `rule_out` settings, the judge's new fields
@@ -298,3 +488,11 @@ limit" instead of a count for them.
 5. Not built: Workable, Recruitee and SmartRecruiters readers (smaller PHP shops often hire on
    these), and probing every catalog company's name for a board in the background rather than
    only the ones a run matches.
+6. Built 2026-12-25: what a run records. `funnel`, saved settings on the run, longer steps, the export
+   route, scoped tokens and `make scout-runs`. Migration 0047.
+7. Built 2026-12-25: breadth, the title rule and place settled by code, with the form's labels and
+   the text of Copy format.
+8. Built 2026-12-25: judging six at once, and never-judged jobs first.
+9. Not built: daily picks in the worker. `kind`, `daily_picks`, `scout_picks` and the ceiling.
+   Migration 0048.
+10. Not built: Today's picks and its switch on the Scout page.

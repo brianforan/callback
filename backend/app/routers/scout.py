@@ -10,9 +10,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 
 from app.app_config import daily_limit, get_value
-from app.deps import CurrentProfile, CurrentUser, Db
+from app.deps import CurrentProfile, CurrentUser, Db, ScoutReader
 from app.models import (
     Application,
+    FactSheet,
     Profile,
     ScoutRun,
     ScoutSettings,
@@ -32,6 +33,7 @@ from app.schemas import (
     ScoutLimitRangeOut,
     ScoutOut,
     ScoutReportOut,
+    ScoutRunExport,
     ScoutRunOut,
     ScoutRunStart,
     ScoutSettingsIn,
@@ -65,6 +67,8 @@ from app.scout.limits import (
 from app.scout.match import clean_levels, effective_must_have, effective_rule_out
 from app.scout.report import build_report
 from app.scout.work import profile_inputs_key
+from app.tailoring.rules import claimable_skills
+from app.vocabulary import user_vocabulary
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/scout", tags=["scout"])
@@ -72,6 +76,7 @@ router = APIRouter(prefix="/api/scout", tags=["scout"])
 
 _ACTIVE = (TailorStatus.QUEUED.value, TailorStatus.RUNNING.value)
 _RUNS_SHOWN = 20
+_RUNS_EXPORTED = 50
 
 
 def _midnight(now: datetime) -> datetime:
@@ -165,6 +170,12 @@ def _load(db: Session, profile: Profile) -> ScoutSettings | None:
     return db.scalar(select(ScoutSettings).where(ScoutSettings.profile_id == profile.id))
 
 
+def _fact_sheet_skills(db: Session, profile: Profile) -> list[str]:
+    """What Wide net ranks by when the Must use list is empty, as the engine reads it."""
+    sheet = db.scalar(select(FactSheet.content).where(FactSheet.profile_id == profile.id))
+    return claimable_skills(sheet or "", user_vocabulary(db, profile.user_id))
+
+
 @router.get("", response_model=ScoutOut)
 def get_scout(user: CurrentUser, profile: CurrentProfile, db: Db) -> ScoutOut:
     """The plan and daily caps are the account's. The settings are the active profile's."""
@@ -195,6 +206,7 @@ def get_scout(user: CurrentUser, profile: CurrentProfile, db: Db) -> ScoutOut:
         posted_within_options=list(POSTED_WITHIN_DAYS),
         description_max_length=MAX_DESCRIPTION_LENGTH,
         technology_names=list(TECHNOLOGY_NAMES),
+        fact_sheet_skills=_fact_sheet_skills(db, profile),
         settings=_settings_out(_load(db, profile), db),
         history=_history(db, user),
     )
@@ -293,6 +305,8 @@ def _run_out(run: ScoutRun) -> ScoutRunOut:
         stop_message=run.stop_message,
         leads=[ScoutLeadOut.model_validate(lead) for lead in run.leads or []],
         steps=[ScoutStep.model_validate(step) for step in run.steps or []],
+        settings=settings,
+        funnel=run.funnel,
         created_at=run.created_at,
         started_at=run.started_at,
         finished_at=run.finished_at,
@@ -404,6 +418,19 @@ def list_runs(user: CurrentUser, profile: CurrentProfile, db: Db) -> list[ScoutR
         .limit(_RUNS_SHOWN)
     ).all()
     return [_run_out(run) for run in runs]
+
+
+# Before /runs/{run_id}, which would take "export" for a run's id.
+@router.get("/runs/export", response_model=list[ScoutRunExport])
+def export_runs(user: ScoutReader, db: Db) -> list[ScoutRunExport]:
+    """The user's latest runs across every profile, for reading outside the app."""
+    runs = db.scalars(
+        select(ScoutRun)
+        .where(ScoutRun.user_id == user.id)
+        .order_by(ScoutRun.created_at.desc(), ScoutRun.id.desc())
+        .limit(_RUNS_EXPORTED)
+    ).all()
+    return [ScoutRunExport(**_run_out(run).model_dump(), profile_id=run.profile_id) for run in runs]
 
 
 @router.get("/runs/{run_id}", response_model=ScoutRunOut)

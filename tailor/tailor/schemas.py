@@ -143,6 +143,8 @@ class ScoutRequest(BaseModel):
     # Technologies the job's own work must use, any one of them; empty for no stack rule. Code
     # has already checked each posting names one; the judge checks the work really uses it.
     must_have: list[ShortText] = Field(default_factory=list, max_length=40)
+    # Technologies the person would rather use, when none is required. Sent instead of must_have.
+    prefers: list[ShortText] = Field(default_factory=list, max_length=20)
     # Technologies that rule a job out when it requires them.
     rule_out: list[ShortText] = Field(default_factory=list, max_length=20)
     # Levels wanted (intern, junior, mid, senior, staff, principal, manager). Empty for any.
@@ -243,9 +245,9 @@ class PostingText(BaseModel):
     posted_at: ShortText = ""
     text: str = Field(default="", max_length=POSTING_TEXT_MAX)
     error: ShortText = ""
-    # Callback's own check, from its fixed list of the largest US metro areas: the posting's
-    # location is in one. Set by code, never read from the posting.
-    major_metro: bool = False
+    # Callback's own check: the person would move to where this job is, so its place is no
+    # reason to turn it down. Set by code, never read from the posting.
+    place_settled: bool = False
 
 
 PostingLevel = Literal[

@@ -13,8 +13,9 @@ A run, in order:
    scan runs again.
 5. Refresh: the boards behind the first candidates are read again when stale, so closed jobs
    drop out before anything is paid to judge them.
-6. Screen and verify: Haiku judges one posting per call; each one it keeps gets a second look
-   from Sonnet. A lead is kept only when both keep it. Briefs are written when asked for.
+6. Screen and verify, six postings at once: Haiku judges one posting per call; each one it keeps
+   gets a second look from Sonnet. A lead is kept only when both keep it. Briefs are written when
+   asked for.
 
 Every verdict is remembered per profile, and what the judge read from a posting alone (its level,
 whether the US can hire) is stored on the shared catalog job for every later run.
@@ -26,13 +27,13 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select, true
+from sqlalchemy import and_, or_, select, true
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -48,7 +49,6 @@ from app.companies.catalog_worker import (
 from app.companies.discovery import ReadFeed, describe, discover
 from app.companies.feeds import FeedGone, FeedJob
 from app.companies.identity import check_pending_pairs
-from app.listings.query import parse_query
 from app.models import (
     CatalogJob,
     Company,
@@ -59,8 +59,8 @@ from app.models import (
     ScoutSettings,
     utcnow,
 )
-from app.postings.parser import company_key
-from app.schemas import ScoutServiceResult
+from app.postings.parser import BUILTIN, company_key, skills_wanted
+from app.schemas import ScoutFunnel, ScoutServiceResult
 from app.scout.filters import (
     _abroad,
     _known,
@@ -69,6 +69,8 @@ from app.scout.filters import (
     _wrong_mode,
     board_location,
     board_queries,
+    marked_remote,
+    surely_in_us,
 )
 from app.scout.judgment_memory import (
     Memory,
@@ -79,7 +81,6 @@ from app.scout.judgment_memory import (
     store_facts,
     text_key,
 )
-from app.scout.limits import title_query
 from app.scout.match import (
     MIN_TEXT,
     LevelFit,
@@ -90,12 +91,19 @@ from app.scout.match import (
     level_from_value,
     ruled_out,
     search_titles,
+    search_words,
     spec_from_payload,
     stack_passes,
     stack_place,
+    stack_rank,
+    title_likes,
+    title_names_stack,
+    title_words,
 )
 from app.scout.metros import in_major_metro
 from app.scout.work import boundary_from_answer, payload_inputs_key
+from app.tailoring.rules import claimable_skills
+from app.vocabulary import user_vocabulary
 from app.workers import TailorUnavailable
 
 logger = logging.getLogger(__name__)
@@ -114,6 +122,8 @@ SHORT_FACTOR = 3
 REFRESH_JOBS = 120
 REFRESH_COMPANIES = 40
 _READS_AT_ONCE = 8
+# Postings judged at once. Each is one model call at a time.
+JUDGED_AT_ONCE = 6
 _READ_ERRORS = (FeedGone, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError)
 # Costs guessed for a model call before one has been made, in US dollars.
 _FIRST_SCREEN_USD = 0.01
@@ -125,6 +135,10 @@ _DISMISSED_TO_SKIP = 3
 _ON_SITE = ("onsite", "hybrid")
 # Where the stack is named, as rank points: the title beats a requirements line beats a mention.
 _STACK_POINTS = {StackPlace.TITLE: 12, StackPlace.REQUIRED: 8, StackPlace.MENTIONED: 4}
+# When the stack is only preferred, naming it counts a little more than the level does.
+_PREFERRED_POINTS = 3
+# Fact sheet skills named in a run's note before "and N more".
+_SKILLS_NAMED = 12
 
 _STATES = {
     "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA",
@@ -250,6 +264,24 @@ class _Candidate:
     def past_leads(self) -> int:
         return (self.listed.leads or 0) if self.listed is not None else 0
 
+    @property
+    def twin(self) -> tuple[uuid.UUID, str]:
+        """The same for every listing of one job."""
+        return (self.job.company_id, self.job.title_key)
+
+
+@dataclass
+class _Asked:
+    """A posting out with the judge."""
+
+    candidate: _Candidate
+    page: dict[str, Any]
+    name: str
+    # The run's failures in a row when it was sent.
+    failures_before: int
+    # Kept by the screen, and out for its second look.
+    verifying: bool = False
+
 
 def _spread(candidates: list[_Candidate]) -> list[_Candidate]:
     """Best first, with companies taking turns within each level of match, so one company with
@@ -275,7 +307,21 @@ def _spread(candidates: list[_Candidate]) -> list[_Candidate]:
     return spread
 
 
-def _page(job: CatalogJob, company: Company) -> dict[str, Any]:
+def _place_settled(relocation: str, wanted_modes: list[str], job: CatalogJob) -> bool:
+    """Whether code knows the person would take a job where this one is, because they'd move
+    there. Most postings don't say how they're worked, so only one marked remote is left to
+    the judge, with its rules on where people can be hired. So is every job when the person
+    wants only remote work."""
+    if wanted_modes and not set(wanted_modes) & set(_ON_SITE):
+        return False
+    if marked_remote(job.work_mode, job.location):
+        return False
+    if relocation == "anywhere":
+        return surely_in_us(job.location)
+    return _would_move(relocation, job.location)
+
+
+def _page(job: CatalogJob, company: Company, place_settled: bool) -> dict[str, Any]:
     """A catalog job as a posting the judge reads, from its main link."""
     primary = next((source for source in job.sources if source.is_primary), job.sources[0])
     return {
@@ -290,8 +336,8 @@ def _page(job: CatalogJob, company: Company) -> dict[str, Any]:
         "salary": "",
         "posted_at": job.posted_on.isoformat() if job.posted_on else "",
         "text": job.text[:_MAX_POSTING_TEXT],
-        # Decided in code from a fixed list, so the judge doesn't guess which cities count.
-        "major_metro": in_major_metro(job.location),
+        # Decided in code, so the judge doesn't guess which cities count (_place_settled).
+        "place_settled": place_settled,
     }
 
 
@@ -319,20 +365,23 @@ def _lead(page: dict[str, Any], job: CatalogJob, judgment: dict[str, Any]) -> di
 
 def decide(
     spec: MatchSpec, judgment: dict[str, Any], learned_levels: frozenset[PostingLevel]
-) -> tuple[bool, str]:
+) -> tuple[str | None, str]:
     """The final call on a judgment, with code holding the stack and level rules. The judge
-    reads the posting; code, not the judge, decides whether its level is wanted."""
+    reads the posting; code, not the judge, decides whether its level is wanted.
+
+    Returns what turned it down (place, stack, level or work), or None to keep it, and the
+    reason in words."""
     reason = str(judgment.get("reason") or "")
     if not judgment.get("location_ok"):
-        return False, reason or "Not open to where you are."
+        return "place", reason or "Not open to where you are."
     if spec.strict and judgment.get("stack_ok") is False:
-        return False, f"Its own work doesn't use {', '.join(spec.must_have)}. {reason}".strip()
+        return "stack", f"Its own work doesn't use {', '.join(spec.must_have)}. {reason}".strip()
     level = level_from_value(judgment.get("posting_level"))
     if level_fit(spec, level, learned_levels) is LevelFit.OUT:
-        return False, f"A {level.value if level else 'different'}-level role. {reason}".strip()
+        return "level", f"A {level.value if level else 'different'}-level role. {reason}".strip()
     if not judgment.get("keep") or judgment.get("fit") == "none":
-        return False, reason
-    return True, reason
+        return "work", reason
+    return None, reason
 
 
 def run_companies(
@@ -418,6 +467,13 @@ class _Run:
         self.max_checks = int(self.limits["max_pages"])
         self.time_limit = int(self.limits["max_minutes"]) * 60
         self.spec = spec_from_payload(payload)
+        # With nothing on the list, Wide net ranks by what the person's own fact sheet says they
+        # can claim. Balanced and Close fits require only what was asked for.
+        self.vocabulary = BUILTIN
+        self.skills: list[str] = []
+        if payload.get("fit_mode") == "wide" and not self.spec.stack:
+            self.vocabulary = user_vocabulary(db, user_id)
+            self.skills = claimable_skills(payload.get("fact_sheet") or "", self.vocabulary)
         self._use_titles()
         self.hidden = {company_key(name) for name in payload.get("hidden_companies") or []}
         self.location = payload.get("location") or ""
@@ -434,6 +490,8 @@ class _Run:
         self.web_searches = 0
         self.memory: Memory | None = None
         self.counts: Counter[str] = Counter()
+        self.funnel = ScoutFunnel()
+        self.turned_down: Counter[str] = Counter()
 
     # Steps
 
@@ -446,7 +504,7 @@ class _Run:
         key = brief_key(self.payload)
         protected = {
             word
-            for term in self.spec.stack_terms
+            for term in [*self.spec.stack_terms, *self.skills]
             for word in re.findall(r"[a-z0-9]+", term.lower())
         }
         if self.profile_id is not None:
@@ -479,6 +537,8 @@ class _Run:
                 "the job boards and from companies found on the web.",
             )
         candidates = self._refresh(candidates)
+        self.funnel.closed = self.funnel.queued - len(candidates)
+        self.funnel.unread = len(candidates)
         stopped = self._judge_all(candidates, key)
         self._memory_notes()
         self._settle_pairs(set(companies) | {item.company.id for item in candidates})
@@ -497,7 +557,7 @@ class _Run:
         settings with the stack and levels code holds it to, and the work boundary's titles when
         they're the ones searched under."""
         self.titles = search_titles(self.payload)
-        self.families = [parse_query(title_query(phrase)) for phrase in self.titles]
+        self.title_words = [search_words(phrase) for phrase in self.titles]
         self.brief = {**self.payload, "title_families": self.titles, **brief_lines(self.spec)}
 
     def _read_work(self) -> None:
@@ -554,9 +614,14 @@ class _Run:
         return made
 
     def _spec_note(self) -> str:
-        stack = (
-            f"must use {' or '.join(self.spec.must_have)}" if self.spec.strict else "no stack rule"
-        )
+        named = " or ".join(self.spec.stack)
+        stack = "no stack rule"
+        if named:
+            stack = f"must use {named}" if self.spec.strict else f"prefers {named}"
+        elif self.skills:
+            more = len(self.skills) - _SKILLS_NAMED
+            stack = f"prefers your fact sheet's skills ({', '.join(self.skills[:_SKILLS_NAMED])}"
+            stack += f" and {more} more)" if more > 0 else ")"
         ruled = f"; rules out {', '.join(self.spec.rule_out)}" if self.spec.rule_out else ""
         return f"Matching: {stack}{ruled}; levels: {self.spec.describe_levels()}."
 
@@ -589,7 +654,7 @@ class _Run:
     def _catalog_companies(self) -> None:
         if self.stages.read_feed is None or self.profile_id is None:
             return
-        terms = self.spec.stack_terms or board_queries(self.payload)
+        terms = self.spec.stack_terms if self.spec.strict else board_queries(self.payload)
         finds = discover_from_catalog(
             self.db,
             self.user_id,
@@ -647,7 +712,19 @@ class _Run:
             matches = (
                 or_(
                     CatalogJob.company_id.in_(list(listed)),
-                    *(CatalogJob.title.ilike(f"%{word}%") for word in self.titles),
+                    *(
+                        and_(
+                            *(
+                                or_(*(CatalogJob.title.ilike(like) for like in likes))
+                                for likes in title_likes(phrase)
+                            )
+                        )
+                        for phrase in self.titles
+                    ),
+                    *(
+                        CatalogJob.title.ilike(f"%{word}%")
+                        for word in [*self.spec.title_terms, *self.skills]
+                    ),
                 )
                 if self.titles
                 else true()
@@ -682,6 +759,7 @@ class _Run:
         self.counts["scanned"] = len(jobs)
         for job, company in jobs:
             if not job.sources:
+                self.counts["unlinked"] += 1
                 continue
             reason = self._left_out(
                 job, company, left_out, learned, relocation, wanted_modes, skip_agencies
@@ -689,12 +767,26 @@ class _Run:
             if reason is not None:
                 self.counts[reason] += 1
                 continue
-            if self.memory is not None and self.memory.skip(job):
+            settled = _place_settled(relocation, wanted_modes, job)
+            if self.memory is not None and self.memory.skip(job, settled):
                 # Counted by the memory, and named in the run's notes.
                 continue
             listed = companies.get(company.id)
             candidates.append(self._candidate(job, company, listed[1] if listed else None))
-        return _spread(candidates)
+        self.funnel.scanned = self.counts["scanned"]
+        self.funnel.left_out = {
+            rule: count for rule, count in self.counts.items() if rule != "scanned"
+        }
+        self.funnel.remembered = dict(self.memory.counts) if self.memory is not None else {}
+        self.funnel.queued = len(candidates)
+        if self.memory is None:
+            return _spread(candidates)
+        # Jobs turned down under other settings are worth another look, but only after the ones
+        # this profile has never had judged.
+        again = [item for item in candidates if self.memory.turned_down_before(item.job)]
+        self.counts["again"] = len(again)
+        seen = {item.job.id for item in again}
+        return _spread([item for item in candidates if item.job.id not in seen]) + _spread(again)
 
     def _left_out(
         self,
@@ -720,7 +812,7 @@ class _Run:
             place = stack_place(self.spec, job.title, job.text)
             if not stack_passes(self.spec, place):
                 return "nice_only" if place is StackPlace.NICE_ONLY else "stack"
-        elif not self._title_fits(job.title):
+        if not self._title_fits(job.title):
             return "title"
         if ruled_out(self.spec, job.title, job.text):
             return "rule_out"
@@ -746,26 +838,45 @@ class _Run:
         return None
 
     def _title_fits(self, title: str) -> bool:
-        """With no stack rule: one of the titles searched under in the title. With none at all,
-        the judge decides."""
-        if self.families:
-            return any(search.matches_title(title, "") for search in self.families)
-        return True
+        """Every word of a title searched under, or one of the brief's technologies, or a skill
+        the run ranks by. With no titles to search under, the judge decides."""
+        return (
+            not self.title_words
+            or self._names_a_search_title(title)
+            or title_names_stack(self.spec, title)
+            or any(self.vocabulary.in_text(name, title) for name in self.skills)
+        )
+
+    def _names_a_search_title(self, title: str) -> bool:
+        words = title_words(title)
+        return any(wanted <= words for wanted in self.title_words)
 
     def _candidate(
         self, job: CatalogJob, company: Company, listed: ProfileCompany | None
     ) -> _Candidate:
         level = job_level(job)
         strength = 0
+        place = stack_place(self.spec, job.title, job.text)
         if self.spec.strict:
-            strength += _STACK_POINTS.get(stack_place(self.spec, job.title, job.text), 0)
-        if any(search.matches_title(job.title, "") for search in self.families):
-            strength += 2 if self.spec.strict else 4
+            strength += _STACK_POINTS.get(place, 0)
+            if self._names_a_search_title(job.title):
+                strength += 2
+        elif stack_rank(place):
+            strength += _PREFERRED_POINTS
+        elif self.skills:
+            strength += self._skill_points(job)
         if self.spec.levels and level_fit(self.spec, level) is LevelFit.EXACT:
             strength += 2
         if listed is not None:
             strength += 1
         return _Candidate(job, company, listed, strength, level)
+
+    def _skill_points(self, job: CatalogJob) -> int:
+        """Up to _PREFERRED_POINTS for the share of the job's skills the person can claim. One
+        in common is worth one point at most, since most jobs name something common."""
+        wanted = skills_wanted(f"{job.title}\n{job.text}", self.vocabulary)
+        shared = len(wanted & set(self.skills))
+        return min(shared, round(_PREFERRED_POINTS * shared / len(wanted))) if wanted else 0
 
     def _memory_notes(self) -> int:
         """Say what the profile's memory left out without asking the judge. How many notes."""
@@ -782,10 +893,12 @@ class _Run:
             if self.counts[key]
         ]
         reasons = "; ".join(left_out)
+        again = self.counts["again"]
+        last = f" {again} turned down before, under other settings, go last." if again else ""
         self.tally.step(
             "note",
             f"{self.counts['scanned']} open jobs in the catalog could match, "
-            f"{len(candidates)} to check{f' ({reasons})' if reasons else ''}.",
+            f"{len(candidates)} to check{f' ({reasons})' if reasons else ''}.{last}",
         )
 
     def _discover(self, found: int) -> bool:
@@ -873,100 +986,173 @@ class _Run:
         return still_open
 
     def _judge_all(self, candidates: list[_Candidate], key: str) -> tuple[str, str] | None:
-        """Screen, then verify, each candidate in turn until a limit stops the run."""
+        """Screen, then verify, the candidates in order, several at once, until a limit stops
+        the run. Only the model calls run on other threads. At a limit nothing new starts, and
+        the postings already begun are finished and counted."""
+        waiting = list(candidates)
+        out: dict[Future[dict[str, Any]], _Asked] = {}
         failures = 0
-        learned = self.memory.levels if self.memory is not None else frozenset()
-        for index, candidate in enumerate(candidates):
-            # What the last posting taught (its facts on the shared catalog job, the verdict) is
-            # committed before the next model call. Held to the end, those catalog rows stayed
-            # locked for the whole run, and a board search recording the same jobs waited
-            # minutes, then deadlocked with this run recording its leads.
-            self.db.commit()
-            if len(self.leads) >= self.target:
-                found = f"Found {len(self.leads)} leads, the number you asked for."
-                return ("target_reached", found)
-            if self.checked >= self.max_checks:
-                return (
-                    "max_pages",
-                    f"Checked {self.checked} postings, the limit, with "
-                    f"{len(candidates) - index} more left.",
-                )
-            if self.clock() - self.started >= self.time_limit:
-                minutes = self.limits["max_minutes"]
-                return ("time_limit", f"Reached the {minutes}-minute time limit.")
-            if self.tally.spent + self._next_cost() > self.budget:
-                return ("budget", f"Reached this run's spending ceiling (${self.budget:.2f}).")
-            twin = (candidate.job.company_id, candidate.job.title_key)
-            if self.memory is not None and twin in self.memory.twin_rejections:
-                # The same job, posted elsewhere, was turned down earlier in this run.
-                self.memory.counts["twin"] += 1
-                continue
-            name = f"{candidate.company.name}, {candidate.job.title}"
-            page = _page(candidate.job, candidate.company)
-            judgment = self._ask("judge", self.stages.judge, page, name)
-            if judgment is None:
-                failures += 1
-                if failures >= _MAX_FAILURES_IN_A_ROW:
-                    return ("model_error", "The judge failed several times in a row.")
-                continue
-            failures = 0
-            self.checked += 1
-            store_facts(candidate.job, judgment)
-            keep, reason = decide(self.spec, judgment, learned)
-            if keep and self.stages.verify is not None:
-                verified = self._ask("verify", self.stages.verify, page, name)
-                if verified is None:
-                    # Unverified, so not kept; the screen's verdict isn't remembered either.
-                    self.tally.step("skipped", f"{name}: couldn't get a second look this time.")
-                    continue
-                judgment = {**verified, "verified": True}
-                store_facts(candidate.job, judgment)
-                keep, reason = decide(self.spec, judgment, learned)
-            judgment = {**judgment, "keep": keep}
-            if self.memory is not None and self.profile_id is not None:
-                remember(
-                    self.db,
-                    self.user_id,
-                    self.profile_id,
-                    self.run_id,
-                    candidate.job,
-                    key,
-                    judgment,
-                )
-            if not keep:
-                self.tally.step("skipped", f"{name}: {reason}")
-                if self.memory is not None:
-                    self.memory.note_rejection(candidate.job, bool(judgment.get("location_ok")))
-                continue
-            if judgment.get("agency") and self.payload.get("agency_mode") == "skip":
-                self.tally.step("skipped", f"{name}: posted by an agency, {judgment['agency']}")
-                continue
-            self.leads.append(_lead(page, candidate.job, judgment))
-            fit = f"a {judgment['fit']} fit. {judgment.get('work_match') or ''}".strip()
-            self.tally.step("lead", f"{name}: {fit}")
-        self.db.commit()
+        with ThreadPoolExecutor(max_workers=JUDGED_AT_ONCE) as pool:
+            while True:
+                stopped = self._limit_reached(list(out.values()), len(waiting), failures)
+                # The first posting goes alone: its answer puts the fact sheet in the model's
+                # prompt cache for the rest, and says what a call really costs.
+                room = JUDGED_AT_ONCE if self.checked else 1
+                if stopped is None and len(out) < room:
+                    candidate = self._next_candidate(waiting, list(out.values()))
+                    if candidate is not None:
+                        asked = self._begin(candidate, failures)
+                        out[self._send(pool, asked)] = asked
+                        continue
+                self.funnel.unread = len(waiting)
+                if not out:
+                    return stopped
+                done, _ = wait(out, return_when=FIRST_COMPLETED)
+                # In the order they were sent, so the same answers give the same report.
+                for future in [sent for sent in out if sent in done]:
+                    asked = out.pop(future)
+                    judgment = self._answer(future, asked)
+                    if judgment is not None:
+                        failures = 0 if failures < _MAX_FAILURES_IN_A_ROW else failures
+                    elif not asked.verifying and asked.failures_before == failures:
+                        # Calls that were out together and failed together count once.
+                        failures += 1
+                    second_look = self._decide(asked, judgment, key)
+                    # What this posting taught (its facts on the shared catalog job, the verdict)
+                    # is committed before waiting on another model call. Held to the end, those
+                    # catalog rows stayed locked for the whole run, and a board search recording
+                    # the same jobs waited minutes, then deadlocked with this run recording its
+                    # leads.
+                    self.db.commit()
+                    if second_look:
+                        asked.verifying = True
+                        out[self._send(pool, asked)] = asked
+
+    def _limit_reached(
+        self, out: list[_Asked], waiting: int, failures: int
+    ) -> tuple[str, str] | None:
+        """Why no other posting may start now, counting the ones being judged. A limit that only
+        those would reach can pass once they answer, so the run ends on one when none is out."""
+        if failures >= _MAX_FAILURES_IN_A_ROW:
+            return ("model_error", "The judge failed several times in a row.")
+        if not waiting:
+            return None
+        if len(self.leads) >= self.target:
+            return ("target_reached", f"Found {len(self.leads)} leads, the number you asked for.")
+        if self.checked + sum(not asked.verifying for asked in out) >= self.max_checks:
+            return (
+                "max_pages",
+                f"Checked {self.checked} postings, the limit, with {waiting} more left.",
+            )
+        if self.clock() - self.started >= self.time_limit:
+            minutes = self.limits["max_minutes"]
+            return ("time_limit", f"Reached the {minutes}-minute time limit.")
+        promised = sum(self._cost_left(asked.verifying) for asked in out)
+        if self.tally.spent + promised + self._cost_left() > self.budget:
+            return ("budget", f"Reached this run's spending ceiling (${self.budget:.2f}).")
         return None
 
-    def _next_cost(self) -> float:
-        """What the next posting could cost: a screen, and a verify if it's kept."""
-        cost = self.tally.last.get("judge", _FIRST_SCREEN_USD)
+    def _next_candidate(self, waiting: list[_Candidate], out: list[_Asked]) -> _Candidate | None:
+        """Take the first posting that can be judged now. One listed twice waits for its other
+        listing's answer, and is dropped when that was turned down."""
+        judging = {asked.candidate.twin for asked in out}
+        rejected = self.memory.twin_rejections if self.memory is not None else set()
+        index = 0
+        while index < len(waiting):
+            candidate = waiting[index]
+            if self.memory is not None and candidate.twin in rejected:
+                # The same job, posted elsewhere, was turned down earlier in this run.
+                self.memory.counts["twin"] += 1
+                self.funnel.repeats += 1
+                del waiting[index]
+            elif candidate.twin in judging:
+                index += 1
+            else:
+                return waiting.pop(index)
+        return None
+
+    def _begin(self, candidate: _Candidate, failures: int) -> _Asked:
+        settled = _place_settled(
+            self.payload.get("relocation") or "none",
+            self.payload.get("work_modes") or [],
+            candidate.job,
+        )
+        return _Asked(
+            candidate=candidate,
+            page=_page(candidate.job, candidate.company, settled),
+            name=f"{candidate.company.name}, {candidate.job.title}",
+            failures_before=failures,
+        )
+
+    def _send(self, pool: ThreadPoolExecutor, asked: _Asked) -> Future[dict[str, Any]]:
+        call = self.stages.judge
+        if asked.verifying and self.stages.verify is not None:
+            call = self.stages.verify
+        return pool.submit(call, {"brief": self.brief, "posting": asked.page})
+
+    def _answer(self, future: Future[dict[str, Any]], asked: _Asked) -> dict[str, Any] | None:
+        """One judge call's answer, counted against the run. None when it failed."""
+        stage = "verify" if asked.verifying else "judge"
+        try:
+            answer = future.result()
+        except TailorUnavailable as exc:
+            self.tally.add_failed(stage, exc)
+            what = "double-check" if asked.verifying else "judge"
+            self.tally.step("error", f"Couldn't {what} {asked.name}: {exc}")
+            return None
+        self.tally.add(stage, answer)
+        judgment = dict(answer["judgment"])
+        # They'd move there, but a posting can still refuse to hire anyone from the US.
+        if asked.page["place_settled"] and judgment.get("us_hireable") != "no":
+            judgment["location_ok"] = True
+        return judgment
+
+    def _decide(self, asked: _Asked, judgment: dict[str, Any] | None, key: str) -> bool:
+        """Act on one answer: turn the posting down, keep it as a lead, or return True to ask
+        for a second look first."""
+        name, job = asked.name, asked.candidate.job
+        if judgment is None:
+            if asked.verifying:
+                # Unverified, so not kept; the screen's verdict isn't remembered either.
+                self.turned_down["unverified"] += 1
+                self.tally.step("skipped", f"{name}: couldn't get a second look this time.")
+            else:
+                self.funnel.failed += 1
+            return False
+        if not asked.verifying:
+            self.checked += 1
+        store_facts(job, judgment)
+        learned = self.memory.levels if self.memory is not None else frozenset()
+        against, reason = decide(self.spec, judgment, learned)
+        if asked.verifying:
+            judgment["verified"] = True
+            against = "verify" if against is not None else None
+        elif against is None and self.stages.verify is not None:
+            return True
+        judgment["keep"] = against is None
+        if self.memory is not None and self.profile_id is not None:
+            remember(self.db, self.user_id, self.profile_id, self.run_id, job, key, judgment)
+        if against is not None:
+            self.turned_down[against] += 1
+            self.tally.step("skipped", f"{name}: {reason}")
+            if self.memory is not None:
+                self.memory.note_rejection(job, bool(judgment.get("location_ok")))
+            return False
+        if judgment.get("agency") and self.payload.get("agency_mode") == "skip":
+            self.turned_down["agency"] += 1
+            self.tally.step("skipped", f"{name}: posted by an agency, {judgment['agency']}")
+            return False
+        self.leads.append(_lead(asked.page, job, judgment))
+        fit = f"a {judgment['fit']} fit. {judgment.get('work_match') or ''}".strip()
+        self.tally.step("lead", f"{name}: {fit}")
+        return False
+
+    def _cost_left(self, verifying: bool = False) -> float:
+        """What a posting could still cost: a screen unless it had one, and a verify."""
+        cost = 0.0 if verifying else self.tally.last.get("judge", _FIRST_SCREEN_USD)
         if self.stages.verify is not None:
             cost += self.tally.last.get("verify", _FIRST_VERIFY_USD)
         return cost
-
-    def _ask(
-        self, stage: str, call: Stage, page: dict[str, Any], name: str
-    ) -> dict[str, Any] | None:
-        """One judge call, counted against the run. None when it failed."""
-        try:
-            answer = call({"brief": self.brief, "posting": page})
-        except TailorUnavailable as exc:
-            self.tally.add_failed(stage, exc)
-            what = "judge" if stage == "judge" else "double-check"
-            self.tally.step("error", f"Couldn't {what} {name}: {exc}")
-            return None
-        self.tally.add(stage, answer)
-        return dict(answer["judgment"])
 
     def _settle_pairs(self, company_ids: set[uuid.UUID]) -> None:
         """Check queued company pairs that involve this run's companies, charged to this run."""
@@ -986,6 +1172,9 @@ class _Run:
 
     def _finish(self, code: str, message: str) -> ScoutServiceResult:
         self.tally.step("stop", message)
+        self.funnel.judged = self.checked
+        self.funnel.turned_down = dict(self.turned_down)
+        self.funnel.kept = len(self.leads)
         logger.info(
             "Scout run stopped (%s): %d leads, %d postings checked, $%.3f",
             code,
@@ -1006,6 +1195,7 @@ class _Run:
             steps=self.tally.steps,
             cost_breakdown={part: round(value, 4) for part, value in self.tally.costs.items()},
             request_costs=self.tally.request_costs,
+            funnel=self.funnel,
         )
 
 

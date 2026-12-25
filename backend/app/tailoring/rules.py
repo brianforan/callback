@@ -13,7 +13,12 @@ from datetime import date
 from enum import StrEnum
 
 from app.models import Resume
-from app.postings.parser import TECHNOLOGY_NAMES, canonical_technology, technology_mentions
+from app.postings.parser import (
+    TECHNOLOGY_NAMES,
+    Vocabulary,
+    canonical_technology,
+    technology_mentions,
+)
 from app.resumes.matching import JobFacts, build_profile, score_job
 from app.resumes.structure import parse_resume
 from app.resumes.variants import Baselines
@@ -156,6 +161,21 @@ def parse_skills_status(markdown: str) -> FactSheetSkills:
                 continue
             _merge(phrases, phrase, status)
     return FactSheetSkills(technologies=technologies, phrases=phrases)
+
+
+def claimable_skills(markdown: str, vocabulary: Vocabulary) -> list[str]:
+    """The skills the "Skills status" table says can be claimed, in the table's order, read with
+    the person's own vocabulary, so it works for any field and not only software."""
+    names: dict[str, None] = {}
+    for skill, status_cell in _table_rows(markdown):
+        if _status_of(status_cell) is SkillStatus.CLAIMABLE:
+            row = vocabulary.mentions(skill)
+            names.update(
+                dict.fromkeys(
+                    sorted(row, key=lambda name: vocabulary.pattern(name).search(skill).start())
+                )
+            )
+    return list(names)
 
 
 def _phrase_in(phrase: str, text: str) -> bool:

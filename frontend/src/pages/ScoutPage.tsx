@@ -3,8 +3,10 @@ import {
   Anchor,
   Button,
   Chip,
+  CopyButton,
   Grid,
   Group,
+  Modal,
   NumberInput,
   Paper,
   Progress,
@@ -16,8 +18,9 @@ import {
   TextInput,
   Title,
 } from '@mantine/core';
+import { useDisclosure } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
-import { IconCheck, IconEye, IconLock, IconX } from '@tabler/icons-react';
+import { IconCheck, IconCopy, IconEye, IconLock, IconX } from '@tabler/icons-react';
 import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 
@@ -34,6 +37,17 @@ import {
   useSaveScout,
   useScout,
 } from '../lib/queries';
+import {
+  cleanTitlePhrases,
+  ENGINE,
+  LOCATION_MAX_LENGTH,
+  MAX_TECHNOLOGIES,
+  MAX_TITLE_PHRASES,
+  pasteFormat,
+  rangeFor,
+  readPastedSettings,
+  TITLE_PHRASE_MAX_LENGTH,
+} from '../lib/scoutSettings';
 import { SECTIONS } from '../lib/sections';
 import type {
   AgencyMode,
@@ -41,21 +55,14 @@ import type {
   PostingLevel,
   Relocation,
   Scout,
-  ScoutLimitRange,
   ScoutSettingsPayload,
   ScoutWorkBoundary,
   WorkMode,
 } from '../lib/types';
 
 const COLOR = SECTIONS.scout.color;
-// Matches the server's limit on a location.
-const LOCATION_MAX_LENGTH = 120;
-
-// Match the server's limits on title phrases and the work line.
-const MAX_TITLE_PHRASES = 15;
+// Matches the server's limit on the work line.
 const WORK_MAX_LENGTH = 200;
-const TITLE_PHRASE_MIN_LENGTH = 2;
-const TITLE_PHRASE_MAX_LENGTH = 60;
 // Suggested to profiles that use the built-in software skills: the titles Scout once offered.
 const SOFTWARE_TITLE_PHRASES = [
   'forward deployed',
@@ -66,29 +73,6 @@ const SOFTWARE_TITLE_PHRASES = [
   'automation engineer',
   'integration engineer',
 ];
-
-/** Typed phrases as the server keeps them: spaces tidied, quotes dropped, too-short and repeated
- * ones left out. */
-function cleanTitlePhrases(phrases: string[]): string[] {
-  const seen = new Set<string>();
-  return phrases
-    .map((phrase) => phrase.replaceAll('"', ' ').split(/\s+/).filter(Boolean).join(' '))
-    .filter((phrase) => {
-      const key = phrase.toLowerCase();
-      if (phrase.length < TITLE_PHRASE_MIN_LENGTH || seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-}
-
-// Scout's one engine, as the server stores it. Its ranges and past runs are keyed so.
-const ENGINE = 'companies';
-
-function rangeFor(config: Scout, key: string): ScoutLimitRange {
-  const base = config.limits.find((limit) => limit.key === key);
-  if (!base) throw new Error(`No Scout limit named ${key}`);
-  return base.by_engine?.[ENGINE] ?? base;
-}
 
 // The limits the form shows, in this order. Every other limit keeps its saved value.
 const SHOWN_LIMITS = ['target_leads', 'max_pages', 'max_searches', 'max_minutes'];
@@ -151,10 +135,10 @@ const FITS: { value: FitMode; label: string; hint: string }[] = [
   {
     value: 'wide',
     label: 'Wide net',
-    hint: 'Keeps stretches: any job whose work matches, even if you meet only some of what it asks.',
+    hint: 'Finds the most. Keeps stretches, and jobs that use none of your Preferred technologies.',
   },
-  { value: 'balanced', label: 'Balanced', hint: 'Keeps jobs you meet most of. A gap or two is fine.' },
-  { value: 'close', label: 'Close fits', hint: 'Keeps only jobs you meet nearly everything for.' },
+  { value: 'balanced', label: 'Balanced', hint: 'Keeps jobs you meet most of that use something on your Must use list.' },
+  { value: 'close', label: 'Close fits', hint: 'Keeps only jobs you meet nearly everything for that use something on your Must use list.' },
 ];
 
 const RELOCATIONS: { value: Relocation; label: string; hint: string }[] = [
@@ -186,8 +170,8 @@ const AGENCY_MODES: { value: AgencyMode; label: string; hint: string }[] = [
 ];
 
 const DESCRIPTION_PLACEHOLDER =
-  'e.g. Engineering roles where I work with operations or finance teams to automate how they ' +
-  'work. Laravel, remote, small to mid-size companies.';
+  "e.g. The day-to-day work you want, the kind of team or company, and anything you'd rather " +
+  'not do.';
 
 function toPayload(settings: ScoutSettingsPayload): ScoutSettingsPayload {
   return {
@@ -452,7 +436,114 @@ function WorkLine({ boundary, locked }: { boundary: ScoutWorkBoundary | null; lo
   );
 }
 
+const PASTE_PLACEHOLDER = `{
+  "description": "The day-to-day work you want",
+  "title_families": ["project manager"],
+  "levels": ["mid", "senior"],
+  "work_modes": ["remote"],
+  "limits": { "target_leads": 25 }
+}`;
+
+/** Settings pasted as JSON, such as from another assistant, checked and shown as changes
+ * before they fill the form. Nothing is saved here. */
+function PasteSettingsModal({
+  opened,
+  onClose,
+  config,
+  draft,
+  onFill,
+}: {
+  opened: boolean;
+  onClose: () => void;
+  config: Scout;
+  draft: ScoutSettingsPayload;
+  onFill: (settings: ScoutSettingsPayload) => void;
+}) {
+  const [text, setText] = useState('');
+  const result = text.trim() ? readPastedSettings(text, draft, config) : null;
+
+  function fill() {
+    if (!result?.ok) return;
+    onFill(result.settings);
+    setText('');
+    onClose();
+  }
+
+  return (
+    <Modal opened={opened} onClose={onClose} title="Paste settings as JSON" size="lg">
+      <Stack gap="sm">
+        <Group justify="space-between" align="flex-start" wrap="nowrap" gap="sm">
+          <Text size="sm" c="dimmed">
+            Uses the settings&rsquo; own key names. Keys you leave out keep what the form shows.
+            Nothing is saved until you press Save settings. Give an assistant the format to
+            write it for you.
+          </Text>
+          <CopyButton value={pasteFormat(config)}>
+            {({ copied, copy }) => (
+              <Button
+                size="xs"
+                variant="light"
+                color={copied ? 'green' : COLOR}
+                leftSection={copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
+                onClick={copy}
+                style={{ flexShrink: 0 }}
+              >
+                {copied ? 'Copied' : 'Copy format'}
+              </Button>
+            )}
+          </CopyButton>
+        </Group>
+        <Textarea
+          aria-label="Settings JSON"
+          placeholder={PASTE_PLACEHOLDER}
+          autosize
+          minRows={9}
+          maxRows={20}
+          ff="monospace"
+          value={text}
+          onChange={(event) => setText(event.currentTarget.value)}
+          data-autofocus
+        />
+        {result && !result.ok && (
+          <Alert color="red" variant="light" title="Can't use this yet">
+            <Stack gap={4}>
+              {result.errors.map((error) => (
+                <Text key={error} size="sm">
+                  {error}
+                </Text>
+              ))}
+            </Stack>
+          </Alert>
+        )}
+        {result?.ok && (
+          <Stack gap={4}>
+            <Text size="sm">
+              {result.changed.length
+                ? `Would change: ${result.changed.join(', ')}.`
+                : 'Nothing would change.'}
+            </Text>
+            {result.ignored.length > 0 && (
+              <Text size="xs" c="dimmed">
+                Ignored, not Scout settings: {result.ignored.join(', ')}.
+              </Text>
+            )}
+          </Stack>
+        )}
+        <Group justify="flex-end" gap="xs">
+          <Button variant="default" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button color={COLOR} disabled={!result?.ok || !result.changed.length} onClick={fill}>
+            Fill the form
+          </Button>
+        </Group>
+      </Stack>
+    </Modal>
+  );
+}
+
 function ScoutForm({ config }: { config: Scout }) {
+  const [pasting, paste] = useDisclosure(false);
   const save = useSaveScout();
   const profiles = useProfiles();
   const saved = toPayload(config.settings);
@@ -483,11 +574,12 @@ function ScoutForm({ config }: { config: Scout }) {
       !ruledInText.has(name) && !draft.must_have.includes(name) && !draft.rule_out.includes(name),
   );
   const boundary = config.settings.work_boundary;
-  // A run searches under the boundary's titles when none are picked and nothing must be used.
-  const boundaryTitles =
-    boundary && draft.title_families.length === 0 && draft.must_have.length === 0
-      ? boundary.titles
-      : [];
+  // A run searches under the boundary's titles when none are picked.
+  const boundaryTitles = boundary && draft.title_families.length === 0 ? boundary.titles : [];
+  // Under Wide net the same list ranks jobs instead of leaving them out.
+  const stackPreferred = draft.fit_mode === 'wide';
+  const stackLabel = stackPreferred ? 'Preferred' : 'Must use';
+  const sheetSkills = config.fact_sheet_skills ?? [];
   const activeProfile = profiles.data?.profiles.find(
     (profile) => profile.id === profiles.data?.active_id,
   );
@@ -532,16 +624,27 @@ function ScoutForm({ config }: { config: Scout }) {
 
               <Stack gap={6}>
                 <TagsInput
-                  label="Must use"
-                  description="Jobs must use one of these in their own work: named in the title or the requirements, not only as a nice-to-have. Leave empty for no stack rule."
-                  placeholder={draft.must_have.length ? '' : 'e.g. Laravel'}
+                  label={stackLabel}
+                  description={
+                    stackPreferred
+                      ? 'Not required: jobs naming one of these are checked first, and a job without them can still fit. Leave empty to use the skills in your fact sheet. To require one, pick Balanced or Close fits under How strict.'
+                      : 'Jobs must use one of these in their own work: named in the title or the requirements, not only as a nice-to-have. Leave empty for no stack rule.'
+                  }
+                  placeholder={draft.must_have.length ? '' : 'Type a technology or tool'}
                   data={config.technology_names ?? []}
                   value={draft.must_have}
                   onChange={(values) => update({ must_have: values })}
-                  maxTags={12}
+                  maxTags={MAX_TECHNOLOGIES}
                   clearable
                   disabled={locked}
                 />
+                {stackPreferred && draft.must_have.length === 0 && (
+                  <Text size="xs" c="dimmed">
+                    {sheetSkills.length > 0
+                      ? `From your fact sheet: ${sheetSkills.join(', ')}.`
+                      : 'No claimable skills found in your fact sheet, so jobs are ranked without them. Add a Skills status table to it to change that.'}
+                  </Text>
+                )}
                 {suggested.length > 0 && !locked && (
                   <Group gap={6}>
                     <Text size="xs" c="dimmed">
@@ -553,7 +656,7 @@ function ScoutForm({ config }: { config: Scout }) {
                       color={COLOR}
                       onClick={() => update({ must_have: [...draft.must_have, ...suggested] })}
                     >
-                      Add to Must use
+                      Add to {stackLabel}
                     </Button>
                   </Group>
                 )}
@@ -562,11 +665,11 @@ function ScoutForm({ config }: { config: Scout }) {
               <TagsInput
                 label="Rule out"
                 description="Jobs that require any of these are left out."
-                placeholder={draft.rule_out.length ? '' : 'e.g. MuleSoft'}
+                placeholder={draft.rule_out.length ? '' : 'Type a technology or tool'}
                 data={config.technology_names ?? []}
                 value={draft.rule_out}
                 onChange={(values) => update({ rule_out: values })}
-                maxTags={12}
+                maxTags={MAX_TECHNOLOGIES}
                 clearable
                 disabled={locked}
               />
@@ -604,7 +707,7 @@ function ScoutForm({ config }: { config: Scout }) {
               <Stack gap={6}>
                 <TagsInput
                   label="Titles to search under"
-                  description="Phrases a job title might use, each matched exactly. Press Enter to add one. With a Must use list, these rank matching titles first; without one, a title must name one of them (or, with none picked, one Scout read from your baselines)."
+                  description={`Press Enter to add one. A job's title must have every word of one of these, in any order, or name something on your ${stackLabel} list${stackPreferred ? ' (or in your fact sheet, when the list is empty)' : ''}. Level words don't count, and developer means the same as engineer. With none picked, Scout uses titles it read from your baselines.`}
                   placeholder={draft.title_families.length ? '' : 'e.g. solutions engineer'}
                   value={draft.title_families}
                   onChange={(values) => update({ title_families: cleanTitlePhrases(values) })}
@@ -680,8 +783,8 @@ function ScoutForm({ config }: { config: Scout }) {
                 </Chip.Group>
                 <TextInput
                   label="Location"
-                  description="A city, region or country. Remote jobs must be open to someone there. Naming the US, a state (Philadelphia, PA) or a US time zone also leaves out jobs open only abroad."
-                  placeholder="e.g. Philadelphia, PA or US East Coast"
+                  description="A city, region or country. Remote jobs must be open to someone there. Naming the US, a state (Chicago, IL) or a US time zone also leaves out jobs open only abroad."
+                  placeholder="e.g. Chicago, IL or US East Coast"
                   maxLength={LOCATION_MAX_LENGTH}
                   value={draft.location}
                   onChange={(event) => update({ location: event.currentTarget.value })}
@@ -726,7 +829,7 @@ function ScoutForm({ config }: { config: Scout }) {
 
               <Stack gap={6}>
                 <Text size="sm" fw={500}>
-                  How close a fit
+                  How strict
                 </Text>
                 <SegmentedControl
                   data={FITS.map(({ value, label }) => ({ value, label }))}
@@ -737,8 +840,8 @@ function ScoutForm({ config }: { config: Scout }) {
                   fullWidth
                 />
                 <Text size="xs" c="dimmed">
-                  {fitHint} This is about your gaps, never the stack: Must use stays strict. Each
-                  lead is marked a strong fit, a good fit or a stretch.
+                  {fitHint} Titles, Rule out and Levels apply either way. Each lead is marked a
+                  strong fit, a good fit or a stretch.
                 </Text>
               </Stack>
 
@@ -793,7 +896,17 @@ function ScoutForm({ config }: { config: Scout }) {
                 >
                   Reset to defaults
                 </Button>
+                <Button variant="subtle" color="gray" disabled={locked} onClick={paste.open}>
+                  Paste JSON
+                </Button>
               </Group>
+              <PasteSettingsModal
+                opened={pasting}
+                onClose={paste.close}
+                config={config}
+                draft={draft}
+                onFill={setEdited}
+              />
               {config.settings.updated_at && (
                 <Text size="xs" c="dimmed">
                   Last saved {formatDateTime(config.settings.updated_at)}

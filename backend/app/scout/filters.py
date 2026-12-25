@@ -12,15 +12,16 @@ from typing import Any
 
 from app.postings.parser import canonical_url, company_key
 from app.scout.limits import title_query
-from app.scout.match import search_titles, spec_from_payload
+from app.scout.match import search_titles, search_words, spec_from_payload
 from app.workers import TailorUnavailable
 
 logger = logging.getLogger(__name__)
 
 _WORK_MODES = {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite", "on-site": "onsite"}
-# Job board searches made from the run's settings: its Must use technologies, or a phrase for
-# each title family picked when it has none, up to a few searches.
+# Job board searches made from the run's settings, up to a few (board_queries).
 _MAX_BOARD_QUERIES = 3
+# Characters kept of a run's step: enough for a note naming every rule of the code gate.
+MAX_STEP_DETAIL = 1_000
 # A Location that names the US, a state or a US time zone narrows job board results to jobs open
 # to someone in the US, which is the one place Job listings can check. Anything else sends none.
 _US_STATES = (
@@ -82,6 +83,9 @@ _IN_US = (
     re.compile(rf"\b(?:USA?|U\.S\.(?:A\.)?|United States|{_US_STATES})(?![\w.])", re.I),
     re.compile(rf"(?:^|[\s,(])(?:{_US_CODES}|E[SD]?T|P[SD]?T|C[SD]?T|M[SD]?T)(?![\w.])"),
 )
+# The state codes _US_CODES leaves out for being words, safe to read after a comma: "Ada, OK".
+_WORD_CODE = re.compile(r",\s*(?:IN|OR|ME|OK|HI)(?=\s*(?:$|[,;|/)]))")
+_REMOTE_PLACE = re.compile(r"\b(?:remote|anywhere|distributed|work from home|wfh)\b", re.I)
 
 
 @dataclass
@@ -115,7 +119,11 @@ class _Tally:
 
     def step(self, kind: str, detail: str) -> None:
         self.steps.append(
-            {"kind": kind, "detail": detail[:300], "request": len(self.request_costs)}
+            {
+                "kind": kind,
+                "detail": detail[:MAX_STEP_DETAIL],
+                "request": len(self.request_costs),
+            }
         )
 
     def add_failed(self, stage: str, error: TailorUnavailable) -> None:
@@ -168,6 +176,22 @@ def board_location(location: str) -> str:
     return "us" if any(pattern.search(text) for pattern in _US_LOCATION) else ""
 
 
+def surely_in_us(location: str | None) -> bool:
+    """Whether a posting's location names a place in the US and nowhere else. Some state codes
+    are country codes too, so "Toronto, ON, CA" and "Berlin, DE" aren't."""
+    text = location or ""
+    if _ABROAD.search(text):
+        return False
+    return any(pattern.search(text) for pattern in (*_IN_US, _WORD_CODE))
+
+
+def marked_remote(work_mode: str | None, location: str | None) -> bool:
+    """Whether a posting says it's remote, by its work mode or in its location."""
+    return _WORK_MODES.get((work_mode or "").strip().lower()) == "remote" or bool(
+        _REMOTE_PLACE.search(location or "")
+    )
+
+
 def _abroad(page_location: str, us_only: bool) -> bool:
     """With a US Location, a posting placed only outside the US. One that says nothing is left
     to the judge, as is one that names the US anywhere, such as "London or New York"."""
@@ -178,10 +202,16 @@ def _abroad(page_location: str, us_only: bool) -> bool:
 
 
 def board_queries(payload: dict[str, Any]) -> list[str]:
-    """Job board searches for a brief: each Must use technology, else each title phrase it
-    searches under as an exact phrase, up to a few searches."""
+    """Job board searches for a brief, up to a few: each Must use technology, or each title it
+    searches under as an exact phrase when it has none. A preferred stack gets one search, and
+    titles the rest, leaving out one that only adds a level to another."""
     spec = spec_from_payload(payload)
-    queries = [f'"{name}"' if " " in name else name for name in spec.must_have]
-    if not queries:
-        queries = [title_query(phrase) for phrase in search_titles(payload)]
+    stack = [f'"{name}"' if " " in name else name for name in spec.stack]
+    titles = [title_query(phrase) for phrase in search_titles(payload)]
+    queries = stack or titles
+    if spec.prefers and titles:
+        by_words: dict[frozenset[str], str] = {}
+        for phrase in search_titles(payload):
+            by_words.setdefault(search_words(phrase), title_query(phrase))
+        queries = [stack[0], *by_words.values()]
     return list(dict.fromkeys(queries))[:_MAX_BOARD_QUERIES]

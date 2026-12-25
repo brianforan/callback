@@ -135,8 +135,8 @@ How to work:
 names, and that hire where the person lives (or remotely in their country, or where the brief's \
 Relocation line says they'd move).
 - Search the hiring systems directly: site:boards.greenhouse.io, site:job-boards.greenhouse.io, \
-site:jobs.lever.co or site:jobs.ashbyhq.com with the stack or the kind of work, such as \
-site:jobs.lever.co laravel. Their results are company job boards, which is what's wanted. Lists \
+site:jobs.lever.co or site:jobs.ashbyhq.com, each followed by a technology they know or the \
+kind of work they do. Their results are company job boards, which is what's wanted. Lists \
 of companies using a technology, and company directories, help too.
 - After each search, call add_companies with every company that might fit: its name, its own \
 website, and the careers or job board link from the results when there is one. Say in a few \

@@ -27,6 +27,7 @@ from app.models import (
     PostingLevel,
     ProfileCompany,
     ProfileCompanyOrigin,
+    ProfileTerm,
     ScoutRun,
     ScoutSettings,
     User,
@@ -776,6 +777,8 @@ def test_a_stack_rule_is_strict_and_plain_titles_need_no_stack_rule(client, sess
         assert judge.calls == []
 
 
+GO_JOB = "Requirements\n- Go services on Kubernetes and Docker\n" + "We run software. " * 20
+JAVA_JOB = "Requirements\n- Java and Spring, some Docker\n" + "We run software. " * 20
 PHARMA = (
     "Own the brand plan for a diabetes medicine, work with sales, market access and agencies, "
     "and take promotional pieces through medical, legal and regulatory review. "
@@ -1087,6 +1090,88 @@ def test_a_wide_net_ranks_the_stack_but_leaves_nothing_out_for_it(client, sessio
         assert order == ["Senior Software Engineer"]
         assert result.leads == []
         assert result.funnel.turned_down == {"stack": 1}
+
+
+SHEET = """# Facts
+
+## Skills status
+
+| Skill | Status |
+| --- | --- |
+| {claimable} | Claimable |
+| Java, Salesforce | Never claim |
+"""
+
+
+def test_a_wide_net_with_no_list_ranks_by_the_persons_own_fact_sheet(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Software Engineer", text=JAVA_JOB)
+        _job(db, user, profile, "globex", "Software Engineer, Tools", text=GO_JOB)
+        # A title naming a skill they claim gets in without being a title searched under.
+        _job(db, user, profile, "initech", "Kubernetes Administrator", text=GO_JOB)
+        _job(db, user, profile, "hooli", "Account Executive", text=GO_JOB)
+        db.commit()
+
+        def order(**changes):
+            judge = BriefJudge()
+            payload = _payload(
+                **{
+                    "description": "Any engineering work",
+                    "must_have": [],
+                    "title_families": ["software engineer"],
+                    "fit_mode": "wide",
+                    **changes,
+                }
+            )
+            result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+            notes = " ".join(step.detail for step in result.steps)
+            return [page["title"] for page in judge.calls], notes, judge.briefs[0]
+
+        sheet = SHEET.format(claimable="Go, Kubernetes, Docker")
+        titles, notes, brief = order(fact_sheet=sheet)
+        assert set(titles[:2]) == {"Software Engineer, Tools", "Kubernetes Administrator"}
+        assert titles[2:] == ["Software Engineer"]
+        assert "prefers your fact sheet's skills (Go, Kubernetes, Docker)" in notes
+        # The judge reads the fact sheet itself, so the skills aren't sent as a preference.
+        assert (brief["must_have"], brief["prefers"]) == ([], [])
+
+        # A different person's sheet ranks the same jobs the other way round.
+        titles, _, _ = order(fact_sheet=SHEET.format(claimable="Java, Spring"))
+        assert titles[0] == "Software Engineer"
+
+        # Nothing is assumed about someone with no fact sheet, and a typed list wins over one.
+        titles, notes, _ = order(fact_sheet="")
+        assert "no stack rule" in notes
+        assert set(titles) == {"Software Engineer", "Software Engineer, Tools"}
+        _, notes, _ = order(fact_sheet=sheet, must_have=["Java"], description="Typed")
+        assert "prefers Java" in notes
+        # Balanced requires only what was asked for, never the whole fact sheet.
+        _, notes, _ = order(fact_sheet=sheet, fit_mode="balanced")
+        assert "no stack rule" in notes
+
+
+def test_fact_sheet_skills_come_from_any_field(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        profile.software_skills = False
+        db.add(ProfileTerm(profile_id=profile.id, name="Veeva CRM", aliases=["Veeva"]))
+        _job(db, user, profile, "acme", "Brand Manager", text=PHARMA)
+        _job(db, user, profile, "globex", "Brand Manager, Diabetes", text=PHARMA + "\nVeeva daily.")
+        db.commit()
+        judge = Judge()
+        payload = _payload(
+            description="Brand marketing",
+            must_have=[],
+            title_families=["brand manager"],
+            fit_mode="wide",
+            fact_sheet=SHEET.format(claimable="Veeva CRM"),
+        )
+        run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+        assert [page["title"] for page in judge.calls] == [
+            "Brand Manager, Diabetes",
+            "Brand Manager",
+        ]
 
 
 def test_code_settles_the_place_when_they_would_move_there(client, session_factory):

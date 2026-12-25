@@ -75,13 +75,13 @@ export function pasteFormat(config: Scout): string {
   });
   const firstLimit = config.limits[0];
   const example = {
-    description: 'Backend work on Laravel apps for operations and finance teams.',
-    must_have: ['Laravel'],
-    rule_out: ['MuleSoft'],
+    description: 'Coordinating projects between clients, vendors and our own teams.',
+    must_have: [],
+    rule_out: [],
     levels: ['mid', 'senior'],
-    title_families: ['backend engineer', 'software engineer'],
+    title_families: ['project coordinator', 'project manager'],
     work_modes: ['remote'],
-    location: 'Philadelphia, PA',
+    location: 'Chicago, IL',
     relocation: 'none',
     posted_within_days: config.posted_within_options.at(-1) ?? null,
     fit_mode: 'balanced',
@@ -95,12 +95,12 @@ export function pasteFormat(config: Scout): string {
     'Every key is optional: a key you leave out keeps its current value. Use only these keys and values.',
     '',
     `"description": text, at most ${config.description_max_length} characters. The day-to-day work the person wants, in plain words. A model judging each job reads it as "What the person wants". A "no X" written here isn't enforced in code; put X in rule_out.`,
-    `"must_have": list of technology names, at most ${MAX_TECHNOLOGIES}. With fit_mode "balanced" or "close", a job is kept only if its own work uses at least one of them (named in the title or requirements, not only as a nice-to-have). With "wide" they are only preferred: they rank jobs higher and leave none out. [] means no stack rule. Never null. Best with 1 to 4 names; leave it [] for non-technical work and rely on title_families.`,
+    `"must_have": list of technology names, at most ${MAX_TECHNOLOGIES}. With fit_mode "balanced" or "close", a job is kept only if its own work uses at least one of them (named in the title or requirements, not only as a nice-to-have). With "wide" they are only preferred: they rank jobs higher and leave none out. [] means no stack rule, and with "wide" ranks jobs by the skills in the person's own fact sheet. Never null. Use [] unless the person asked for particular technologies; never guess them.`,
     `"rule_out": list of technology names, at most ${MAX_TECHNOLOGIES}. Jobs that require any of them are left out. [] for none. Never null.`,
     `"levels": list of ${choices(LEVELS)}. One level either side of a pick is kept as a stretch. [] means any level except intern and manager; "manager" means managing people.`,
     `"title_families": list of job title phrases, at most ${MAX_TITLE_PHRASES}, each ${TITLE_PHRASE_MIN_LENGTH} to ${TITLE_PHRASE_MAX_LENGTH} characters. A job's title must hold every word of one of them, in any order, or name a must_have technology or its language. Developer, programmer and engineer count as the same word, and so do full-stack and fullstack. Keep them short, common and lowercase, with no level words ("backend engineer", not "Senior Backend Engineer II"). [] uses titles Scout read from the person's baselines.`,
     `"work_modes": list of ${choices(WORK_MODES)}. [] for any.`,
-    `"location": text, at most ${LOCATION_MAX_LENGTH} characters: where the person lives, such as "Philadelphia, PA" or "US East Coast". "" for anywhere.`,
+    `"location": text, at most ${LOCATION_MAX_LENGTH} characters: where the person lives, such as "Chicago, IL" or "US East Coast". "" for anywhere.`,
     `"relocation": ${choices(RELOCATIONS)}. For onsite and hybrid jobs: "none" means within commuting distance of location, "metro" means they'd move to one of the 50 or so largest US metro areas, "anywhere" means anywhere in the US.`,
     `"posted_within_days": ${choices(config.posted_within_options)} | null (any time).`,
     `"fit_mode": ${choices(FIT_MODES)}. How strict the search is: "wide" finds the most, keeping stretches and treating must_have as a preference; "balanced" requires must_have and keeps jobs the person meets most of; "close" requires must_have and keeps only near-complete matches. It never loosens rule_out or levels.`,
@@ -148,7 +148,7 @@ export function readPastedSettings(
     return { ok: false, errors: ['Paste one search: a JSON object, not a list.'] };
   }
   if (data === null || typeof data !== 'object') {
-    return { ok: false, errors: ['Paste a JSON object, such as {"must_have": ["Laravel"]}.'] };
+    return { ok: false, errors: ['Paste a JSON object, such as {"levels": ["senior"]}.'] };
   }
 
   const input = data as Record<string, unknown>;

@@ -28,6 +28,7 @@ const config = {
   posted_within_options: [7, 14, 30],
   description_max_length: 600,
   technology_names: ['Laravel', 'PostgreSQL', 'MuleSoft'],
+  fact_sheet_skills: [],
 } as unknown as Scout;
 
 const current: ScoutSettingsPayload = {
@@ -152,8 +153,9 @@ describe('the format given to an assistant', () => {
     expect(format).toContain('It never loosens rule_out or levels.');
   });
 
-  it('gives an example the paste accepts', () => {
+  it('gives an example the paste accepts, with no technology for a model to copy', () => {
     const example = format.slice(format.indexOf('Example:') + 'Example:'.length);
+    expect(JSON.parse(example)).toMatchObject({ must_have: [], rule_out: [] });
     expect(readPastedSettings(example, current, config).ok).toBe(true);
   });
 });

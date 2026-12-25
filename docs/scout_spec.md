@@ -341,14 +341,25 @@ is "How strict".
 
 - With Wide net the judge is told `Prefers: Laravel, Python. A job without them can still fit.`
   instead of a Must use line, and `stack_ok` never rejects.
-- Under Wide net the form labels the list "Preferred" and says it isn't required.
+- **With an empty list, Wide net prefers what the person's own fact sheet says they can claim:**
+  the claimable rows of its Skills status table, read with their own vocabulary
+  (docs/skills_spec.md), so it works in any field. Nothing is assumed about someone without one.
+  A typed list replaces the fact sheet's. These skills rank jobs and let in a title that names
+  one; they aren't sent to the judge, which reads the fact sheet itself. Balanced and Close fits
+  never use them, since requiring a whole fact sheet would rule out good jobs.
+- Under Wide net the form labels the list "Preferred" and says it isn't required. With it empty,
+  the form lists the skills from the fact sheet (`fact_sheet_skills` on `GET /api/scout`).
+- Examples on the form, in Copy format and in tailor's search prompt name no technology, so they
+  don't steer anyone toward one stack.
 - Saved settings with Wide net change meaning, and nothing is migrated. The option's hint on the
   form explains it.
 - Wide net searches the job boards for the first Must use technology and the first two titles,
   counting "software engineer" and "senior software engineer" as one.
   The other two search as today.
 - Rank under Wide net: names a preferred technology outside a nice-to-have (+3), exact level (+2),
-  a company on the profile's list (+1), then as today.
+  a company on the profile's list (+1), then as today. With the fact sheet's skills it's the share
+  of the job's skills, outside a nice-to-have, that they can claim: up to +3, and no more points
+  than skills in common.
 
 ### Titles
 
@@ -357,7 +368,8 @@ The title rule applies to every run, with or without a Must use list. A title pa
 - it holds every word of one search title, in any order. Search titles are the picked phrases, else
   the work boundary's. Level words are ignored; "full-stack", "full stack" and "fullstack" are one
   word, as are the spellings of backend and frontend; developer and programmer count as engineer;
-- it names a Must use technology, an implied name, or its language (PHP for Laravel).
+- it names a Must use technology, an implied name, or its language (PHP for Laravel), or a fact
+  sheet skill when Wide net ranks by those.
 
 Checked against the server's runs with a script, before building: exact phrases, as the gate
 compares titles now, would have lost 37 of 159 past leads ("Senior Full-Stack Engineer", "PHP

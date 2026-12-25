@@ -932,6 +932,16 @@ def test_a_label_is_limited_in_length(client, session_factory):
     assert client.post("/api/scout/runs", json={"label": "x" * 60}).status_code == 201
 
 
+def test_scout_shows_the_skills_the_fact_sheet_allows(client):
+    assert client.get("/api/scout").json()["fact_sheet_skills"] == []
+    sheet = (
+        "## Skills status\n| Skill | Status |\n| --- | --- |\n"
+        "| Docker, Go | Claimable |\n| Java | Never claim |\n| SQL | Secondary |"
+    )
+    assert client.put("/api/fact-sheet", json={"content": sheet}).status_code == 200
+    assert client.get("/api/scout").json()["fact_sheet_skills"] == ["Docker", "Go", "SQL"]
+
+
 def test_must_use_rule_out_and_levels_are_saved_and_reach_the_run(client, session_factory):
     _make_premium(session_factory)
     # Never saved: the description's technologies stand in, and a "no" rules one out.

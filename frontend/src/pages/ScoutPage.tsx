@@ -170,8 +170,8 @@ const AGENCY_MODES: { value: AgencyMode; label: string; hint: string }[] = [
 ];
 
 const DESCRIPTION_PLACEHOLDER =
-  'e.g. Engineering roles where I work with operations or finance teams to automate how they ' +
-  'work. Laravel, remote, small to mid-size companies.';
+  "e.g. The day-to-day work you want, the kind of team or company, and anything you'd rather " +
+  'not do.';
 
 function toPayload(settings: ScoutSettingsPayload): ScoutSettingsPayload {
   return {
@@ -437,9 +437,8 @@ function WorkLine({ boundary, locked }: { boundary: ScoutWorkBoundary | null; lo
 }
 
 const PASTE_PLACEHOLDER = `{
-  "description": "Backend work on Laravel apps for operations teams",
-  "must_have": ["Laravel"],
-  "rule_out": ["MuleSoft"],
+  "description": "The day-to-day work you want",
+  "title_families": ["project manager"],
   "levels": ["mid", "senior"],
   "work_modes": ["remote"],
   "limits": { "target_leads": 25 }
@@ -580,6 +579,7 @@ function ScoutForm({ config }: { config: Scout }) {
   // Under Wide net the same list ranks jobs instead of leaving them out.
   const stackPreferred = draft.fit_mode === 'wide';
   const stackLabel = stackPreferred ? 'Preferred' : 'Must use';
+  const sheetSkills = config.fact_sheet_skills ?? [];
   const activeProfile = profiles.data?.profiles.find(
     (profile) => profile.id === profiles.data?.active_id,
   );
@@ -627,10 +627,10 @@ function ScoutForm({ config }: { config: Scout }) {
                   label={stackLabel}
                   description={
                     stackPreferred
-                      ? 'Not required: jobs naming one of these are checked first, and a job without them can still fit. To require one, pick Balanced or Close fits under How strict.'
+                      ? 'Not required: jobs naming one of these are checked first, and a job without them can still fit. Leave empty to use the skills in your fact sheet. To require one, pick Balanced or Close fits under How strict.'
                       : 'Jobs must use one of these in their own work: named in the title or the requirements, not only as a nice-to-have. Leave empty for no stack rule.'
                   }
-                  placeholder={draft.must_have.length ? '' : 'e.g. Laravel'}
+                  placeholder={draft.must_have.length ? '' : 'Type a technology or tool'}
                   data={config.technology_names ?? []}
                   value={draft.must_have}
                   onChange={(values) => update({ must_have: values })}
@@ -638,6 +638,13 @@ function ScoutForm({ config }: { config: Scout }) {
                   clearable
                   disabled={locked}
                 />
+                {stackPreferred && draft.must_have.length === 0 && (
+                  <Text size="xs" c="dimmed">
+                    {sheetSkills.length > 0
+                      ? `From your fact sheet: ${sheetSkills.join(', ')}.`
+                      : 'No claimable skills found in your fact sheet, so jobs are ranked without them. Add a Skills status table to it to change that.'}
+                  </Text>
+                )}
                 {suggested.length > 0 && !locked && (
                   <Group gap={6}>
                     <Text size="xs" c="dimmed">
@@ -658,7 +665,7 @@ function ScoutForm({ config }: { config: Scout }) {
               <TagsInput
                 label="Rule out"
                 description="Jobs that require any of these are left out."
-                placeholder={draft.rule_out.length ? '' : 'e.g. MuleSoft'}
+                placeholder={draft.rule_out.length ? '' : 'Type a technology or tool'}
                 data={config.technology_names ?? []}
                 value={draft.rule_out}
                 onChange={(values) => update({ rule_out: values })}
@@ -700,7 +707,7 @@ function ScoutForm({ config }: { config: Scout }) {
               <Stack gap={6}>
                 <TagsInput
                   label="Titles to search under"
-                  description={`Press Enter to add one. A job's title must have every word of one of these, in any order, or name something on your ${stackLabel} list. Level words don't count, and developer means the same as engineer. With none picked, Scout uses titles it read from your baselines.`}
+                  description={`Press Enter to add one. A job's title must have every word of one of these, in any order, or name something on your ${stackLabel} list${stackPreferred ? ' (or in your fact sheet, when the list is empty)' : ''}. Level words don't count, and developer means the same as engineer. With none picked, Scout uses titles it read from your baselines.`}
                   placeholder={draft.title_families.length ? '' : 'e.g. solutions engineer'}
                   value={draft.title_families}
                   onChange={(values) => update({ title_families: cleanTitlePhrases(values) })}
@@ -776,8 +783,8 @@ function ScoutForm({ config }: { config: Scout }) {
                 </Chip.Group>
                 <TextInput
                   label="Location"
-                  description="A city, region or country. Remote jobs must be open to someone there. Naming the US, a state (Philadelphia, PA) or a US time zone also leaves out jobs open only abroad."
-                  placeholder="e.g. Philadelphia, PA or US East Coast"
+                  description="A city, region or country. Remote jobs must be open to someone there. Naming the US, a state (Chicago, IL) or a US time zone also leaves out jobs open only abroad."
+                  placeholder="e.g. Chicago, IL or US East Coast"
                   maxLength={LOCATION_MAX_LENGTH}
                   value={draft.location}
                   onChange={(event) => update({ location: event.currentTarget.value })}

@@ -13,6 +13,7 @@ from app.app_config import daily_limit, get_value
 from app.deps import CurrentProfile, CurrentUser, Db, ScoutReader
 from app.models import (
     Application,
+    FactSheet,
     Profile,
     ScoutRun,
     ScoutSettings,
@@ -66,6 +67,8 @@ from app.scout.limits import (
 from app.scout.match import clean_levels, effective_must_have, effective_rule_out
 from app.scout.report import build_report
 from app.scout.work import profile_inputs_key
+from app.tailoring.rules import claimable_skills
+from app.vocabulary import user_vocabulary
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/scout", tags=["scout"])
@@ -167,6 +170,12 @@ def _load(db: Session, profile: Profile) -> ScoutSettings | None:
     return db.scalar(select(ScoutSettings).where(ScoutSettings.profile_id == profile.id))
 
 
+def _fact_sheet_skills(db: Session, profile: Profile) -> list[str]:
+    """What Wide net ranks by when the Must use list is empty, as the engine reads it."""
+    sheet = db.scalar(select(FactSheet.content).where(FactSheet.profile_id == profile.id))
+    return claimable_skills(sheet or "", user_vocabulary(db, profile.user_id))
+
+
 @router.get("", response_model=ScoutOut)
 def get_scout(user: CurrentUser, profile: CurrentProfile, db: Db) -> ScoutOut:
     """The plan and daily caps are the account's. The settings are the active profile's."""
@@ -197,6 +206,7 @@ def get_scout(user: CurrentUser, profile: CurrentProfile, db: Db) -> ScoutOut:
         posted_within_options=list(POSTED_WITHIN_DAYS),
         description_max_length=MAX_DESCRIPTION_LENGTH,
         technology_names=list(TECHNOLOGY_NAMES),
+        fact_sheet_skills=_fact_sheet_skills(db, profile),
         settings=_settings_out(_load(db, profile), db),
         history=_history(db, user),
     )

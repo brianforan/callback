@@ -797,6 +797,9 @@ export interface Scout {
   description_max_length: number;
   /** The posting parser's technology names, offered for Must use and Rule out. */
   technology_names: string[];
+  /** Skills the active profile's fact sheet says can be claimed. Wide net ranks by them when
+   * must_have is empty. */
+  fact_sheet_skills: string[];
   settings: ScoutSettings;
 }
 

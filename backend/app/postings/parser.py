@@ -945,6 +945,12 @@ _REQUIREMENT_WEIGHT = {
 }
 
 
+def skills_wanted(text: str, vocabulary: Vocabulary = BUILTIN) -> frozenset[str]:
+    """The skills a posting names anywhere but as a nice-to-have."""
+    lines = [line for kind, line in _sections(text) if kind is not Requirement.NICE_TO_HAVE]
+    return frozenset(vocabulary.mentions("\n".join(lines)))
+
+
 def requirement_overlap(left: dict[str, str], right: dict[str, str]) -> float:
     """Weighted Jaccard of two stacks, keyed by name with the requirement as value.
 

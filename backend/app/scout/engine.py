@@ -58,7 +58,7 @@ from app.models import (
     ScoutSettings,
     utcnow,
 )
-from app.postings.parser import company_key
+from app.postings.parser import BUILTIN, company_key, skills_wanted
 from app.schemas import ScoutFunnel, ScoutServiceResult
 from app.scout.filters import (
     _abroad,
@@ -101,6 +101,8 @@ from app.scout.match import (
 )
 from app.scout.metros import in_major_metro
 from app.scout.work import boundary_from_answer, payload_inputs_key
+from app.tailoring.rules import claimable_skills
+from app.vocabulary import user_vocabulary
 from app.workers import TailorUnavailable
 
 logger = logging.getLogger(__name__)
@@ -132,6 +134,8 @@ _ON_SITE = ("onsite", "hybrid")
 _STACK_POINTS = {StackPlace.TITLE: 12, StackPlace.REQUIRED: 8, StackPlace.MENTIONED: 4}
 # When the stack is only preferred, naming it counts a little more than the level does.
 _PREFERRED_POINTS = 3
+# Fact sheet skills named in a run's note before "and N more".
+_SKILLS_NAMED = 12
 
 _STATES = {
     "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA",
@@ -442,6 +446,13 @@ class _Run:
         self.max_checks = int(self.limits["max_pages"])
         self.time_limit = int(self.limits["max_minutes"]) * 60
         self.spec = spec_from_payload(payload)
+        # With nothing on the list, Wide net ranks by what the person's own fact sheet says they
+        # can claim. Balanced and Close fits require only what was asked for.
+        self.vocabulary = BUILTIN
+        self.skills: list[str] = []
+        if payload.get("fit_mode") == "wide" and not self.spec.stack:
+            self.vocabulary = user_vocabulary(db, user_id)
+            self.skills = claimable_skills(payload.get("fact_sheet") or "", self.vocabulary)
         self._use_titles()
         self.hidden = {company_key(name) for name in payload.get("hidden_companies") or []}
         self.location = payload.get("location") or ""
@@ -472,7 +483,7 @@ class _Run:
         key = brief_key(self.payload)
         protected = {
             word
-            for term in self.spec.stack_terms
+            for term in [*self.spec.stack_terms, *self.skills]
             for word in re.findall(r"[a-z0-9]+", term.lower())
         }
         if self.profile_id is not None:
@@ -586,6 +597,10 @@ class _Run:
         stack = "no stack rule"
         if named:
             stack = f"must use {named}" if self.spec.strict else f"prefers {named}"
+        elif self.skills:
+            more = len(self.skills) - _SKILLS_NAMED
+            stack = f"prefers your fact sheet's skills ({', '.join(self.skills[:_SKILLS_NAMED])}"
+            stack += f" and {more} more)" if more > 0 else ")"
         ruled = f"; rules out {', '.join(self.spec.rule_out)}" if self.spec.rule_out else ""
         return f"Matching: {stack}{ruled}; levels: {self.spec.describe_levels()}."
 
@@ -685,7 +700,10 @@ class _Run:
                         )
                         for phrase in self.titles
                     ),
-                    *(CatalogJob.title.ilike(f"%{word}%") for word in self.spec.title_terms),
+                    *(
+                        CatalogJob.title.ilike(f"%{word}%")
+                        for word in [*self.spec.title_terms, *self.skills]
+                    ),
                 )
                 if self.titles
                 else true()
@@ -792,12 +810,13 @@ class _Run:
         return None
 
     def _title_fits(self, title: str) -> bool:
-        """Every word of a title searched under, or one of the brief's technologies. With no
-        titles to search under, the judge decides."""
+        """Every word of a title searched under, or one of the brief's technologies, or a skill
+        the run ranks by. With no titles to search under, the judge decides."""
         return (
             not self.title_words
             or self._names_a_search_title(title)
             or title_names_stack(self.spec, title)
+            or any(self.vocabulary.in_text(name, title) for name in self.skills)
         )
 
     def _names_a_search_title(self, title: str) -> bool:
@@ -816,11 +835,20 @@ class _Run:
                 strength += 2
         elif stack_rank(place):
             strength += _PREFERRED_POINTS
+        elif self.skills:
+            strength += self._skill_points(job)
         if self.spec.levels and level_fit(self.spec, level) is LevelFit.EXACT:
             strength += 2
         if listed is not None:
             strength += 1
         return _Candidate(job, company, listed, strength, level)
+
+    def _skill_points(self, job: CatalogJob) -> int:
+        """Up to _PREFERRED_POINTS for the share of the job's skills the person can claim. One
+        in common is worth one point at most, since most jobs name something common."""
+        wanted = skills_wanted(f"{job.title}\n{job.text}", self.vocabulary)
+        shared = len(wanted & set(self.skills))
+        return min(shared, round(_PREFERRED_POINTS * shared / len(wanted))) if wanted else 0
 
     def _memory_notes(self) -> int:
         """Say what the profile's memory left out without asking the judge. How many notes."""

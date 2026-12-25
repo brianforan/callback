@@ -1547,6 +1547,9 @@ class ScoutOut(BaseModel):
     description_max_length: int
     # The posting parser's technology names, offered for Must use and Rule out.
     technology_names: list[str] = Field(default_factory=list)
+    # Skills the active profile's fact sheet says can be claimed. Wide net ranks by them when
+    # must_have is empty.
+    fact_sheet_skills: list[str] = Field(default_factory=list)
     settings: ScoutSettingsOut
     # What this user's finished runs cost, by engine, measured.
     history: dict[str, "ScoutEngineHistory"] = Field(default_factory=dict)

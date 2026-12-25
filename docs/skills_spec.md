@@ -356,7 +356,8 @@ phrases say which titles to look at.
   phrases a profile, each 2 to 60 characters, unique ignoring case. A profile that uses the
   built-in software list shows today's seven as suggestions to click on; other profiles start
   empty.
-- **Matching.** Each phrase is matched as an exact phrase, as the seven are today
+- **Matching.** (Replaced 2026-12-25: a title needs a phrase's words in any order, in every run.
+  See Titles in docs/scout_spec.md.) Each phrase is matched as an exact phrase, as the seven are today
   (`"forward deployed"`), wherever Scout uses title families: the title gate, the +2 rank for a
   phrase in the title, and the board searches when there's no Must use list.
 - **With none picked.** Built in chunk 9 as today's plain engineering title (`_ENGINEERING_TITLE`
@@ -399,7 +400,8 @@ titles unrelated to the profile.
   the day's runs.
 - **Stored** on `smartsearch_settings.work_boundary` (JSON: work, titles, inputs key, made at,
   edited), so it's per profile like the rest of Scout's settings.
-- **The title check.** With no Must use list and no title phrases picked, the boundary titles act
+- **The title check.** (Since 2026-12-25 the boundary titles act this way with a Must use list too.
+  See Titles in docs/scout_spec.md.) With no Must use list and no title phrases picked, the boundary titles act
   as the picked phrases: the title gate, the +4 rank for one in the title, the SQL prefilter and
   the board searches. With phrases picked or a Must use list, the boundary titles do nothing
   there. `_ENGINEERING_TITLE`, `_ENGINEERING_WORDS` and the +1 rank for an engineering title go.

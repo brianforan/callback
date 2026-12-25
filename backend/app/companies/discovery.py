@@ -82,12 +82,14 @@ def listed_count(db: Session, profile_id: uuid.UUID | None) -> int:
 
 
 def _technologies(payload: dict[str, Any]) -> list[str]:
-    """The brief's Must use list when it has one, else what the fact sheet and description name."""
+    """The brief's Must use list when it has one, else the ones it prefers, then what the fact
+    sheet and description name."""
     spec = spec_from_payload(payload)
-    if spec.must_have:
+    if spec.strict:
         return spec.stack_terms[:_MAX_TECHNOLOGIES]
     text = f"{payload.get('fact_sheet') or ''}\n{payload.get('description') or ''}"
-    return [name for name, _ in technology_mentions(text).most_common(_MAX_TECHNOLOGIES)]
+    named = [name for name, _ in technology_mentions(text).most_common(_MAX_TECHNOLOGIES)]
+    return list(dict.fromkeys([*spec.prefers, *named]))[:_MAX_TECHNOLOGIES]
 
 
 def _own_ref(*links: str) -> HiringRef | None:

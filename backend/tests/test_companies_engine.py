@@ -871,13 +871,13 @@ def test_the_work_boundary_keeps_a_vague_brief_inside_the_profiles_work(client, 
         assert len(work.calls) == 2
         assert work.calls[1]["fact_sheet"].startswith("## Skills")
 
-        # With a Must use list, the boundary's titles don't gate, but the judge still reads it.
+        # With a Must use list, a title must fit the boundary's titles or name the stack.
         judge = BriefJudge()
         laravel = _payload(**{**changed, "must_have": ["Laravel"]})
         run_companies(db, user.id, profile.id, laravel, _work_stages(judge, work), TODAY)
         assert [page["title"] for page in judge.calls] == ["PHP Developer"]
         assert judge.briefs[0]["work"] == "Pharmaceutical brand marketing and pharma sales"
-        assert judge.briefs[0]["title_families"] == []
+        assert judge.briefs[0]["title_families"] == ["brand manager", "sales representative"]
 
 
 def test_an_edited_work_line_is_kept_and_a_failed_read_uses_the_last(client, session_factory):
@@ -933,9 +933,12 @@ def test_the_work_line_is_part_of_the_brief():
     assert brief_key(_payload(work="")) == brief_key(_payload())
     boundary = _payload(must_have=[], work="Pharma", boundary_titles=["brand manager"])
     assert brief_key(boundary) != brief_key({**boundary, "boundary_titles": ["sales manager"]})
-    # With a Must use list, the boundary's titles aren't searched under, so they don't count.
+    # With a Must use list too, since the title is checked in every run.
     strict = {**boundary, "must_have": ["Laravel"]}
-    assert brief_key(strict) == brief_key({**strict, "boundary_titles": ["sales manager"]})
+    assert brief_key(strict) != brief_key({**strict, "boundary_titles": ["sales manager"]})
+    # Picked titles win, so then the boundary's don't count.
+    picked = {**boundary, "title_families": ["brand lead"]}
+    assert brief_key(picked) == brief_key({**picked, "boundary_titles": ["sales manager"]})
 
 
 def test_a_typed_title_phrase_gates_and_ranks_titles(client, session_factory):
@@ -947,7 +950,7 @@ def test_a_typed_title_phrase_gates_and_ranks_titles(client, session_factory):
         _job(db, user, profile, "hooli", "Clinical Systemsx Lead", text=OTHER)
         db.commit()
 
-        # No stack rule: only a title with the exact phrase, in any case, reaches the judge.
+        # No stack rule: only a title with the phrase's words, in any case, reaches the judge.
         judge = Judge()
         payload = _payload(must_have=[], title_families=["Clinical systems"])
         run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
@@ -1025,7 +1028,126 @@ def test_levels_are_flexible_by_one_rung_and_learned_from_wrong_level(client, se
         assert memory.levels == frozenset({PostingLevel.STAFF})
 
 
-def test_the_judge_is_told_which_postings_are_in_a_major_metro(client, session_factory):
+def test_a_stack_brief_checks_titles_too(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Battery Engineer")
+        _job(db, user, profile, "globex", "PHP Developer")
+        _job(db, user, profile, "initech", "Senior Full-Stack Developer")
+        db.commit()
+        judge = Judge()
+        payload = _payload(must_have=["Laravel"], title_families=["full stack engineer"])
+        result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+        # Every text requires Laravel; one title is neither the work nor the stack.
+        assert {page["title"] for page in judge.calls} == {
+            "PHP Developer",
+            "Senior Full-Stack Developer",
+        }
+        assert result.funnel.left_out == {"title": 1}
+
+
+def test_a_wide_net_ranks_the_stack_but_leaves_nothing_out_for_it(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Software Engineer", text=OTHER)
+        _job(db, user, profile, "globex", "Senior Software Engineer")
+        _job(db, user, profile, "initech", "Account Executive")
+        # Not on the profile's list, and only the title words bring it in.
+        elsewhere = _job(db, user, profile, "hooli", "Full-Stack Developer", text=OTHER)
+        db.delete(db.get(ProfileCompany, (profile.id, elsewhere.company_id)))
+        db.commit()
+        titles = ["software engineer", "full stack engineer"]
+
+        def judge(payload):
+            briefs.append(payload["brief"])
+            order.append(payload["posting"]["title"])
+            answer = Judge()(payload)
+            # It would do the work, but not in the stack.
+            answer["judgment"].update(keep=True, fit="stretch", stack_ok=False)
+            return answer
+
+        briefs, order = [], []
+        payload = _payload(must_have=["Laravel"], title_families=titles, fit_mode="wide")
+        result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+        assert order[0] == "Senior Software Engineer"
+        assert set(order) == {
+            "Senior Software Engineer",
+            "Software Engineer",
+            "Full-Stack Developer",
+        }
+        assert {lead.title for lead in result.leads} == set(order)
+        assert (briefs[0]["must_have"], briefs[0]["prefers"]) == ([], ["Laravel"])
+        assert "prefers Laravel" in " ".join(step.detail for step in result.steps)
+        _adds_up(result.funnel)
+
+        # The same search under Balanced requires it, in the gate and after the judge.
+        briefs, order = [], []
+        balanced = {**payload, "fit_mode": "balanced"}
+        result = run_companies(db, user.id, profile.id, balanced, _stages(judge), TODAY)
+        assert order == ["Senior Software Engineer"]
+        assert result.leads == []
+        assert result.funnel.turned_down == {"stack": 1}
+
+
+def test_code_settles_the_place_when_they_would_move_there(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Laravel Engineer", location="Frisco, TX")
+        _job(
+            db,
+            user,
+            profile,
+            "globex",
+            "Laravel Developer",
+            location="Denver, CO",
+            work_mode="hybrid",
+        )
+        _job(db, user, profile, "initech", "Laravel Architect", location="Ada, OK")
+        _job(
+            db,
+            user,
+            profile,
+            "hooli",
+            "Laravel Programmer",
+            location="Austin, TX",
+            work_mode="remote",
+        )
+        db.commit()
+
+        def judge(payload):
+            answer = Judge()(payload)
+            answer["judgment"].update(
+                location_ok=False, us_hireable=hireable, reason="Not a place they'd live."
+            )
+            return answer
+
+        hireable = "yes"
+
+        def kept(**changes):
+            payload = _payload(location="usa", **changes)
+            result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+            db.rollback()
+            return {lead.title for lead in result.leads}, result.funnel.turned_down
+
+        # The judge says no to every place. Code overrules it only where it knows better: not
+        # for a small town, nor a remote job, which can still limit who it hires.
+        assert kept(relocation="metro") == (
+            {"Laravel Engineer", "Laravel Developer"},
+            {"place": 2},
+        )
+        assert kept(relocation="none") == (set(), {"place": 4})
+        assert kept(relocation="anywhere") == (
+            {"Laravel Engineer", "Laravel Developer", "Laravel Architect"},
+            {"place": 1},
+        )
+        # Someone who wants only remote work wouldn't take the office job there.
+        assert kept(relocation="metro", work_modes=["remote"])[0] == set()
+        # Nor does code overrule a posting that can't hire them wherever they live.
+        hireable = "no"
+        assert kept(relocation="anywhere", description="Laravel, afresh") == (set(), {"place": 4})
+
+
+def test_the_judge_is_told_which_places_code_settled(client, session_factory):
     with session_factory() as db:
         user, profile = _owner(db)
         _job(db, user, profile, "acme", "Laravel Engineer", location="Orlando, FL")
@@ -1040,8 +1162,8 @@ def test_the_judge_is_told_which_postings_are_in_a_major_metro(client, session_f
             _stages(judge),
             TODAY,
         )
-        metro = {page["title"]: page["major_metro"] for page in judge.calls}
-        assert metro == {"Laravel Engineer": True, "Laravel Developer": False}
+        settled = {page["title"]: page["place_settled"] for page in judge.calls}
+        assert settled == {"Laravel Engineer": True, "Laravel Developer": False}
 
 
 def test_the_judge_reads_the_facts_and_code_holds_the_rules(client, session_factory):
@@ -1811,6 +1933,9 @@ def test_the_stack_and_levels_are_part_of_the_brief():
     assert brief_key(_payload(must_have=["Django"])) != brief_key(_payload())
     assert brief_key(_payload(levels=["senior"])) != brief_key(_payload())
     assert brief_key(_payload(rule_out=["Java"])) != brief_key(_payload())
+    # A preferred stack is part of it too.
+    wide = _payload(fit_mode="wide", must_have=["Laravel"])
+    assert brief_key(wide) != brief_key({**wide, "must_have": ["Django"]})
 
 
 def _adds_up(funnel):

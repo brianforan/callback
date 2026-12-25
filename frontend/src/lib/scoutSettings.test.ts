@@ -147,6 +147,11 @@ describe('the format given to an assistant', () => {
     expect(format).toContain('Laravel, PostgreSQL, MuleSoft');
   });
 
+  it('says must_have is only preferred under a wide net', () => {
+    expect(format).toContain('With "wide" they are only preferred');
+    expect(format).toContain('It never loosens rule_out or levels.');
+  });
+
   it('gives an example the paste accepts', () => {
     const example = format.slice(format.indexOf('Example:') + 'Example:'.length);
     expect(readPastedSettings(example, current, config).ok).toBe(true);

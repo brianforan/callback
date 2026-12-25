@@ -2,8 +2,8 @@
 
 Status: spec, built 2026-11-06 in one pass (chunks 1 to 4). Chunk 5 is not built. Credits
 replaced by a daily run cap, and settings moved to `app_config`, 2026-11-09 (built). Breadth and
-daily picks (chunks 6 to 10) specified 2026-12-25, only chunk 6 built: where that section differs from the
-rest of this file, it describes what replaces it.
+daily picks (chunks 6 to 10) specified 2026-12-25, chunks 6 and 7 built: where that section differs
+from the rest of this file, it describes what replaces it.
 
 Called SmartSearch until 2026-11-09, when it was renamed Scout everywhere but the database: the
 tables `smartsearch_settings`, `smartsearch_runs` and `smartsearch_briefs`, their constraint
@@ -142,9 +142,9 @@ A job is left out, in this order, with each reason counted in the run's notes:
 | known | Already a posting, hidden, turned down, or passed on by an earlier run (unchanged). |
 | stale | Not seen in the last 30 days (`last_seen`). Board-only jobs are never closed by a feed. |
 | agency | At a company the catalog knows as an agency, when agency listings are skipped. |
-| stack | `must_have` set and none of them (or their implied names) in the title or in the text outside a nice-to-have section. A technology named only under "Nice to have", "Bonus" or "Preferred", or in a line saying it's a plus, doesn't count. |
+| stack | Balanced and Close fits only: `must_have` set and none of them (or their implied names) in the title or in the text outside a nice-to-have section. A technology named only under "Nice to have", "Bonus" or "Preferred", or in a line saying it's a plus, doesn't count. |
 | rule_out | A `rule_out` technology in the title or in a required line. |
-| title | No `must_have`: a title phrase, or with none picked, a title of the profile's work boundary (docs/skills_spec.md, Scout's work boundary). |
+| title | Every run: see "Titles" below. |
 | level | The job's level is more than one rung from every wanted level, or is intern or manager and not wanted. |
 | old, mode, abroad, far | Unchanged. |
 | not open to the US | A US location, and the catalog's stored fact says the posting can't hire in the US. |
@@ -175,10 +175,10 @@ The judgment form, in this order, so facts are settled before the verdict:
 | `us_hireable` | `yes`, `no` or `unclear`: can someone living in the US be hired, read from the posting alone. |
 | `posting_level` | The level the posting hires at, from the posting alone: one of the levels above, or `unclear`. |
 | `stack_ok` | With a Must use line: the job's own day-to-day work uses one of them. False for a nice-to-have, a list of alternatives the team doesn't use, a system to integrate with, or a past-experience example. True with no stack rule. |
-| `keep`, `fit`, `work_match`, `agency`, `reason` | As today. keep needs location_ok and stack_ok. |
+| `keep`, `fit`, `work_match`, `agency`, `reason` | As today. `keep` is about the work and the fit alone; code combines it with place, stack and level. |
 
 Code decides the level, not the model: `keep` is overruled when `posting_level` is outside the
-level rule. "Wide net" now means a wide net on the person's gaps, never on the stack or level.
+level rule. How strict a run is about the stack is in "Breadth" below.
 
 `JudgeRequest.tier` is `screen` (Haiku, effort low, the default) or `verify` (Sonnet,
 `pipeline_verify_model`, effort medium).
@@ -307,7 +307,7 @@ limit" instead of a count for them.
 
 ## Breadth and daily picks
 
-Specified 2026-12-25. Only "What a run records" is built.
+Specified 2026-12-25. Built: Breadth, Titles, Place and "What a run records".
 
 ### Why
 
@@ -344,7 +344,8 @@ is "How strict".
 - Under Wide net the form labels the list "Preferred" and says it isn't required.
 - Saved settings with Wide net change meaning, and nothing is migrated. The option's hint on the
   form explains it.
-- Wide net searches the job boards for the first Must use technology and the first two titles.
+- Wide net searches the job boards for the first Must use technology and the first two titles,
+  counting "software engineer" and "senior software engineer" as one.
   The other two search as today.
 - Rank under Wide net: names a preferred technology outside a nice-to-have (+3), exact level (+2),
   a company on the profile's list (+1), then as today.
@@ -360,13 +361,19 @@ The title rule applies to every run, with or without a Must use list. A title pa
 
 Checked against the server's runs with a script, before building: exact phrases, as the gate
 compares titles now, would have lost 37 of 159 past leads ("Senior Full-Stack Engineer", "PHP
-Developer"). This rule loses 13, and leaves out 117 of December's 227 rejections.
+Developer"). This rule loses 13, and leaves out 117 of December's 227 rejections. The built code
+gives the same counts.
 
 ### Place
 
-For an onsite or hybrid job, code settles the place, as it already does for level. When the
-person would relocate to a major metro and the job is in one, or would relocate anywhere in the US
-and the job is in the US, the judge is told the place is settled and `location_ok` is set to true.
+For a job not marked remote (most postings don't say how they're worked), code settles the
+place, as it already does for level. When the person would relocate to a major metro and the job
+is in one, or would relocate anywhere in the US and the job names only US places, the judge is told
+the place is settled (`place_settled` on the posting) and `location_ok` is set to true. It isn't
+when the person wants only remote work, or when the judge reads that the job can't hire in the US.
+Codes that are a state and a country, as in "Berlin, DE", don't count when the city is a known one
+abroad. Briefs that would relocate get a new `brief_key`, so jobs the judge misplaced are judged
+again once.
 `keep` no longer covers place: the judge answers it for the work and the fit alone, and code
 combines it with place, stack and level. Remote jobs, and places code can't settle, stay with the
 judge.
@@ -467,8 +474,8 @@ queued per day.
    only the ones a run matches.
 6. Built 2026-12-25: what a run records. `funnel`, saved settings on the run, longer steps, the export
    route, scoped tokens and `make scout-runs`. Migration 0047.
-7. Not built: breadth, the title rule and place settled by code, with the form's labels and the
-   text of Copy format.
+7. Built 2026-12-25: breadth, the title rule and place settled by code, with the form's labels and
+   the text of Copy format.
 8. Not built: judging six at once, and never-judged jobs first.
 9. Not built: daily picks in the worker. `kind`, `daily_picks`, `scout_picks` and the ceiling.
    Migration 0048.

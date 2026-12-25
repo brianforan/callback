@@ -32,7 +32,7 @@ from datetime import date, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select, true
+from sqlalchemy import and_, or_, select, true
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -48,7 +48,6 @@ from app.companies.catalog_worker import (
 from app.companies.discovery import ReadFeed, describe, discover
 from app.companies.feeds import FeedGone, FeedJob
 from app.companies.identity import check_pending_pairs
-from app.listings.query import parse_query
 from app.models import (
     CatalogJob,
     Company,
@@ -69,6 +68,8 @@ from app.scout.filters import (
     _wrong_mode,
     board_location,
     board_queries,
+    marked_remote,
+    surely_in_us,
 )
 from app.scout.judgment_memory import (
     Memory,
@@ -79,7 +80,6 @@ from app.scout.judgment_memory import (
     store_facts,
     text_key,
 )
-from app.scout.limits import title_query
 from app.scout.match import (
     MIN_TEXT,
     LevelFit,
@@ -90,9 +90,14 @@ from app.scout.match import (
     level_from_value,
     ruled_out,
     search_titles,
+    search_words,
     spec_from_payload,
     stack_passes,
     stack_place,
+    stack_rank,
+    title_likes,
+    title_names_stack,
+    title_words,
 )
 from app.scout.metros import in_major_metro
 from app.scout.work import boundary_from_answer, payload_inputs_key
@@ -125,6 +130,8 @@ _DISMISSED_TO_SKIP = 3
 _ON_SITE = ("onsite", "hybrid")
 # Where the stack is named, as rank points: the title beats a requirements line beats a mention.
 _STACK_POINTS = {StackPlace.TITLE: 12, StackPlace.REQUIRED: 8, StackPlace.MENTIONED: 4}
+# When the stack is only preferred, naming it counts a little more than the level does.
+_PREFERRED_POINTS = 3
 
 _STATES = {
     "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA",
@@ -275,7 +282,21 @@ def _spread(candidates: list[_Candidate]) -> list[_Candidate]:
     return spread
 
 
-def _page(job: CatalogJob, company: Company) -> dict[str, Any]:
+def _place_settled(relocation: str, wanted_modes: list[str], job: CatalogJob) -> bool:
+    """Whether code knows the person would take a job where this one is, because they'd move
+    there. Most postings don't say how they're worked, so only one marked remote is left to
+    the judge, with its rules on where people can be hired. So is every job when the person
+    wants only remote work."""
+    if wanted_modes and not set(wanted_modes) & set(_ON_SITE):
+        return False
+    if marked_remote(job.work_mode, job.location):
+        return False
+    if relocation == "anywhere":
+        return surely_in_us(job.location)
+    return _would_move(relocation, job.location)
+
+
+def _page(job: CatalogJob, company: Company, place_settled: bool) -> dict[str, Any]:
     """A catalog job as a posting the judge reads, from its main link."""
     primary = next((source for source in job.sources if source.is_primary), job.sources[0])
     return {
@@ -290,8 +311,8 @@ def _page(job: CatalogJob, company: Company) -> dict[str, Any]:
         "salary": "",
         "posted_at": job.posted_on.isoformat() if job.posted_on else "",
         "text": job.text[:_MAX_POSTING_TEXT],
-        # Decided in code from a fixed list, so the judge doesn't guess which cities count.
-        "major_metro": in_major_metro(job.location),
+        # Decided in code, so the judge doesn't guess which cities count (_place_settled).
+        "place_settled": place_settled,
     }
 
 
@@ -504,7 +525,7 @@ class _Run:
         settings with the stack and levels code holds it to, and the work boundary's titles when
         they're the ones searched under."""
         self.titles = search_titles(self.payload)
-        self.families = [parse_query(title_query(phrase)) for phrase in self.titles]
+        self.title_words = [search_words(phrase) for phrase in self.titles]
         self.brief = {**self.payload, "title_families": self.titles, **brief_lines(self.spec)}
 
     def _read_work(self) -> None:
@@ -561,9 +582,10 @@ class _Run:
         return made
 
     def _spec_note(self) -> str:
-        stack = (
-            f"must use {' or '.join(self.spec.must_have)}" if self.spec.strict else "no stack rule"
-        )
+        named = " or ".join(self.spec.stack)
+        stack = "no stack rule"
+        if named:
+            stack = f"must use {named}" if self.spec.strict else f"prefers {named}"
         ruled = f"; rules out {', '.join(self.spec.rule_out)}" if self.spec.rule_out else ""
         return f"Matching: {stack}{ruled}; levels: {self.spec.describe_levels()}."
 
@@ -596,7 +618,7 @@ class _Run:
     def _catalog_companies(self) -> None:
         if self.stages.read_feed is None or self.profile_id is None:
             return
-        terms = self.spec.stack_terms or board_queries(self.payload)
+        terms = self.spec.stack_terms if self.spec.strict else board_queries(self.payload)
         finds = discover_from_catalog(
             self.db,
             self.user_id,
@@ -654,7 +676,16 @@ class _Run:
             matches = (
                 or_(
                     CatalogJob.company_id.in_(list(listed)),
-                    *(CatalogJob.title.ilike(f"%{word}%") for word in self.titles),
+                    *(
+                        and_(
+                            *(
+                                or_(*(CatalogJob.title.ilike(like) for like in likes))
+                                for likes in title_likes(phrase)
+                            )
+                        )
+                        for phrase in self.titles
+                    ),
+                    *(CatalogJob.title.ilike(f"%{word}%") for word in self.spec.title_terms),
                 )
                 if self.titles
                 else true()
@@ -697,7 +728,8 @@ class _Run:
             if reason is not None:
                 self.counts[reason] += 1
                 continue
-            if self.memory is not None and self.memory.skip(job):
+            settled = _place_settled(relocation, wanted_modes, job)
+            if self.memory is not None and self.memory.skip(job, settled):
                 # Counted by the memory, and named in the run's notes.
                 continue
             listed = companies.get(company.id)
@@ -734,7 +766,7 @@ class _Run:
             place = stack_place(self.spec, job.title, job.text)
             if not stack_passes(self.spec, place):
                 return "nice_only" if place is StackPlace.NICE_ONLY else "stack"
-        elif not self._title_fits(job.title):
+        if not self._title_fits(job.title):
             return "title"
         if ruled_out(self.spec, job.title, job.text):
             return "rule_out"
@@ -760,21 +792,30 @@ class _Run:
         return None
 
     def _title_fits(self, title: str) -> bool:
-        """With no stack rule: one of the titles searched under in the title. With none at all,
-        the judge decides."""
-        if self.families:
-            return any(search.matches_title(title, "") for search in self.families)
-        return True
+        """Every word of a title searched under, or one of the brief's technologies. With no
+        titles to search under, the judge decides."""
+        return (
+            not self.title_words
+            or self._names_a_search_title(title)
+            or title_names_stack(self.spec, title)
+        )
+
+    def _names_a_search_title(self, title: str) -> bool:
+        words = title_words(title)
+        return any(wanted <= words for wanted in self.title_words)
 
     def _candidate(
         self, job: CatalogJob, company: Company, listed: ProfileCompany | None
     ) -> _Candidate:
         level = job_level(job)
         strength = 0
+        place = stack_place(self.spec, job.title, job.text)
         if self.spec.strict:
-            strength += _STACK_POINTS.get(stack_place(self.spec, job.title, job.text), 0)
-        if any(search.matches_title(job.title, "") for search in self.families):
-            strength += 2 if self.spec.strict else 4
+            strength += _STACK_POINTS.get(place, 0)
+            if self._names_a_search_title(job.title):
+                strength += 2
+        elif stack_rank(place):
+            strength += _PREFERRED_POINTS
         if self.spec.levels and level_fit(self.spec, level) is LevelFit.EXACT:
             strength += 2
         if listed is not None:
@@ -890,6 +931,8 @@ class _Run:
         """Screen, then verify, each candidate in turn until a limit stops the run."""
         failures = 0
         learned = self.memory.levels if self.memory is not None else frozenset()
+        relocation = self.payload.get("relocation") or "none"
+        wanted_modes = self.payload.get("work_modes") or []
         for index, candidate in enumerate(candidates):
             # What the last posting taught (its facts on the shared catalog job, the verdict) is
             # committed before the next model call. Held to the end, those catalog rows stayed
@@ -918,7 +961,8 @@ class _Run:
                 self.funnel.repeats += 1
                 continue
             name = f"{candidate.company.name}, {candidate.job.title}"
-            page = _page(candidate.job, candidate.company)
+            settled = _place_settled(relocation, wanted_modes, candidate.job)
+            page = _page(candidate.job, candidate.company, settled)
             judgment = self._ask("judge", self.stages.judge, page, name)
             if judgment is None:
                 self.funnel.failed += 1
@@ -989,7 +1033,11 @@ class _Run:
             self.tally.step("error", f"Couldn't {what} {name}: {exc}")
             return None
         self.tally.add(stage, answer)
-        return dict(answer["judgment"])
+        judgment = dict(answer["judgment"])
+        # They'd move there, but a posting can still refuse to hire anyone from the US.
+        if page["place_settled"] and judgment.get("us_hireable") != "no":
+            judgment["location_ok"] = True
+        return judgment
 
     def _settle_pairs(self, company_ids: set[uuid.UUID]) -> None:
         """Check queued company pairs that involve this run's companies, charged to this run."""

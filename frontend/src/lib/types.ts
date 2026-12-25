@@ -732,7 +732,7 @@ export interface ScoutLimit {
 
 export interface ScoutSettingsPayload {
   description: string;
-  /** Titles to search under: phrases the profile typed, each matched exactly. */
+  /** Titles to search under: a job's title must hold every word of one of them. */
   title_families: string[];
   work_modes: WorkMode[];
   location: string;
@@ -742,7 +742,8 @@ export interface ScoutSettingsPayload {
   engine: Engine;
   agency_mode: AgencyMode;
   relocation: Relocation;
-  /** Technologies a job must use, any one of them. Empty for no stack rule. */
+  /** Technologies a job must use, any one of them. Only preferred when fit_mode is wide. Empty
+   * for no stack rule. */
   must_have: string[];
   /** Technologies that rule a job out when it requires them. */
   rule_out: string[];

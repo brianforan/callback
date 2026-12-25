@@ -1,24 +1,30 @@
 """Scout's code gate: what a brief asks of a job, read with no model call, and the plain
 filters every run shares (docs/scout_spec.md)."""
 
+import re
 from datetime import date
 
 from app.models import PostingLevel, Requirement
 from app.postings.parser import technology_requirement
-from app.scout.filters import board_location, board_queries
+from app.scout.filters import board_location, board_queries, marked_remote, surely_in_us
 from app.scout.match import (
     LevelFit,
     MatchSpec,
     StackPlace,
+    brief_lines,
     derived_must_have,
     derived_rule_out,
     level_fit,
     parsed_level,
     ruled_out,
     search_titles,
+    search_words,
     spec_from_payload,
     stack_passes,
     stack_place,
+    title_likes,
+    title_names_stack,
+    title_words,
 )
 
 LARAVEL_SPEC = MatchSpec(("Laravel",), (), frozenset())
@@ -132,15 +138,111 @@ def test_board_queries_come_from_the_stack_or_the_title_phrases():
     assert board_queries(boundary) == ['"brand manager"']
 
 
-def test_titles_picked_win_and_the_boundary_only_fills_in_without_a_stack_rule():
+def test_a_wide_net_prefers_the_stack_instead_of_requiring_it():
+    wide = _spec(must_have=["Laravel", "Python"], rule_out=["Java"], fit_mode="wide")
+    assert (wide.strict, wide.must_have, wide.prefers) == (False, (), ("Laravel", "Python"))
+    assert wide.rule_out == ("Java",)
+    assert stack_passes(wide, StackPlace.NONE)
+    # Still looked for, so a job naming one ranks higher.
+    assert stack_place(wide, "Backend Engineer", POSTING) is StackPlace.REQUIRED
+    assert (brief_lines(wide)["must_have"], brief_lines(wide)["prefers"]) == (
+        [],
+        ["Laravel", "Python"],
+    )
+    for fit_mode in ("balanced", "close"):
+        strict = _spec(must_have=["Laravel"], fit_mode=fit_mode)
+        assert (strict.strict, strict.prefers) == (True, ())
+        assert brief_lines(strict)["must_have"][0] == "Laravel"
+        assert brief_lines(strict)["prefers"] == []
+
+
+def test_a_wide_net_searches_the_boards_for_one_technology_and_two_titles():
+    payload = {
+        "description": "",
+        "must_have": ["Ruby on Rails", "Python"],
+        "boundary_titles": ["software engineer", "senior software engineer", "web developer"],
+    }
+    assert board_queries({**payload, "fit_mode": "wide"}) == [
+        "Rails",
+        '"software engineer"',
+        '"web developer"',
+    ]
+    assert board_queries({**payload, "fit_mode": "balanced"}) == ["Rails", "Python"]
+    untitled = {**payload, "fit_mode": "wide", "boundary_titles": []}
+    assert board_queries(untitled) == ["Rails", "Python"]
+
+
+def _like(patterns, title):
+    """Whether SQL's ILIKE would match one of the patterns."""
+    return any(
+        re.search(".*".join(re.escape(part) for part in pattern.split("%")), title, re.I)
+        for pattern in patterns
+    )
+
+
+def test_a_title_holds_every_word_of_a_search_title_in_any_order():
+    fits = [
+        ("full stack engineer", "Senior Full-Stack Developer (Remote)"),
+        ("full stack engineer", "Fullstack Engineer II"),
+        ("backend engineer", "Software Engineer, Back End"),
+        ("senior software engineer", "Software Developer"),
+        ("web developer", "Web Applications Programmer"),
+        ("internal tools engineer", "Engineer, Internal Tools"),
+    ]
+    for phrase, title in fits:
+        assert search_words(phrase) <= title_words(title), (phrase, title)
+        # The SQL that narrows the catalog must never lose a title the rule would keep.
+        assert all(_like(patterns, title) for patterns in title_likes(phrase)), (phrase, title)
+    for phrase, title in (
+        ("software engineer", "Battery Engineer"),
+        ("clinical systems", "Clinical Systemsx Lead"),
+        ("api engineer", "Capital Engineer"),
+        ("full stack engineer", "Stack Engineer"),
+    ):
+        assert not search_words(phrase) <= title_words(title), (phrase, title)
+    # A search title of nothing but a level still means something.
+    assert search_words("Senior") == {"senior"}
+
+
+def test_a_title_can_name_the_stack_or_its_language_instead():
+    assert title_names_stack(LARAVEL_SPEC, "PHP Developer")
+    assert title_names_stack(LARAVEL_SPEC, "Livewire Specialist")
+    assert not title_names_stack(LARAVEL_SPEC, "Python Developer")
+    assert title_names_stack(_spec(must_have=["Laravel"], fit_mode="wide"), "PHP Developer")
+    assert not title_names_stack(_spec(must_have=[]), "PHP Developer")
+
+
+def test_a_posting_marked_remote_is_told_from_one_that_says_nothing():
+    assert marked_remote("remote", "Denver, CO")
+    assert marked_remote(None, "Remote, US")
+    assert not marked_remote(None, "Denver, CO")
+    assert not marked_remote("hybrid", "Denver, CO")
+
+
+def test_a_place_is_surely_in_the_us_only_when_it_names_nowhere_else():
+    for place in ("Frisco, TX", "Ada, OK", "Indianapolis, IN", "Portland, OR", "United States"):
+        assert surely_in_us(place), place
+    # State codes that are country codes, a place in both, and one that says nothing.
+    for place in (
+        "Toronto, ON, CA",
+        "Berlin, DE",
+        "Bengaluru, KA, IN",
+        "London or New York",
+        "Engineer in or near HQ",
+        "",
+        None,
+    ):
+        assert not surely_in_us(place), place
+
+
+def test_titles_picked_win_and_the_boundary_fills_in_with_or_without_a_stack():
     boundary = {"description": "Anything", "boundary_titles": ["brand manager"]}
     assert search_titles(boundary) == ["brand manager"]
     assert search_titles({**boundary, "title_families": ["medical science liaison"]}) == [
         "medical science liaison"
     ]
-    assert search_titles({**boundary, "must_have": ["Veeva CRM"]}) == []
-    # A description naming a technology is a stack rule too.
-    assert search_titles({**boundary, "description": "Laravel work"}) == []
+    assert search_titles({**boundary, "must_have": ["Veeva CRM"]}) == ["brand manager"]
+    assert search_titles({"description": "Laravel work"}) == []
 
 
 def test_a_us_location_narrows_the_job_boards_to_the_us():

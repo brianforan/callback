@@ -92,6 +92,12 @@ def brief_key(payload: dict[str, Any]) -> str:
     # check them, so they never carry over.
     spec = spec_from_payload(payload)
     parts["must_have"] = list(spec.must_have)
+    if spec.prefers:
+        parts["prefers"] = list(spec.prefers)
+    # Code settles the place of jobs these briefs would move for, so verdicts from when the judge
+    # did, and got some wrong, don't carry over.
+    if parts.get("relocation"):
+        parts["place"] = "settled in code"
     parts["rule_out"] = list(spec.rule_out)
     parts["levels"] = sorted(level.value for level in spec.levels)
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
@@ -147,8 +153,9 @@ class Memory:
     skipped_places: Counter[str] = field(default_factory=Counter)
     skipped_words: Counter[str] = field(default_factory=Counter)
 
-    def skip(self, job: CatalogJob) -> bool:
-        """Whether to leave this job out without asking the judge. Counts why."""
+    def skip(self, job: CatalogJob, place_settled: bool = False) -> bool:
+        """Whether to leave this job out without asking the judge. Counts why. A place code has
+        settled is never left out for what was learned about it."""
         verdict = self.verdicts.get(job.id)
         if verdict is not None and verdict.text_key == text_key(job):
             self.counts["judged"] += 1
@@ -161,6 +168,7 @@ class Memory:
         named = places(job.location)
         if (
             named
+            and not place_settled
             and not _REMOTE.search(job.location or "")
             and all(place in self.places for place in named)
         ):

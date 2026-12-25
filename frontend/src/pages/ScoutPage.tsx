@@ -135,10 +135,10 @@ const FITS: { value: FitMode; label: string; hint: string }[] = [
   {
     value: 'wide',
     label: 'Wide net',
-    hint: 'Keeps stretches: any job whose work matches, even if you meet only some of what it asks.',
+    hint: 'Finds the most. Keeps stretches, and jobs that use none of your Preferred technologies.',
   },
-  { value: 'balanced', label: 'Balanced', hint: 'Keeps jobs you meet most of. A gap or two is fine.' },
-  { value: 'close', label: 'Close fits', hint: 'Keeps only jobs you meet nearly everything for.' },
+  { value: 'balanced', label: 'Balanced', hint: 'Keeps jobs you meet most of that use something on your Must use list.' },
+  { value: 'close', label: 'Close fits', hint: 'Keeps only jobs you meet nearly everything for that use something on your Must use list.' },
 ];
 
 const RELOCATIONS: { value: Relocation; label: string; hint: string }[] = [
@@ -575,11 +575,11 @@ function ScoutForm({ config }: { config: Scout }) {
       !ruledInText.has(name) && !draft.must_have.includes(name) && !draft.rule_out.includes(name),
   );
   const boundary = config.settings.work_boundary;
-  // A run searches under the boundary's titles when none are picked and nothing must be used.
-  const boundaryTitles =
-    boundary && draft.title_families.length === 0 && draft.must_have.length === 0
-      ? boundary.titles
-      : [];
+  // A run searches under the boundary's titles when none are picked.
+  const boundaryTitles = boundary && draft.title_families.length === 0 ? boundary.titles : [];
+  // Under Wide net the same list ranks jobs instead of leaving them out.
+  const stackPreferred = draft.fit_mode === 'wide';
+  const stackLabel = stackPreferred ? 'Preferred' : 'Must use';
   const activeProfile = profiles.data?.profiles.find(
     (profile) => profile.id === profiles.data?.active_id,
   );
@@ -624,8 +624,12 @@ function ScoutForm({ config }: { config: Scout }) {
 
               <Stack gap={6}>
                 <TagsInput
-                  label="Must use"
-                  description="Jobs must use one of these in their own work: named in the title or the requirements, not only as a nice-to-have. Leave empty for no stack rule."
+                  label={stackLabel}
+                  description={
+                    stackPreferred
+                      ? 'Not required: jobs naming one of these are checked first, and a job without them can still fit. To require one, pick Balanced or Close fits under How strict.'
+                      : 'Jobs must use one of these in their own work: named in the title or the requirements, not only as a nice-to-have. Leave empty for no stack rule.'
+                  }
                   placeholder={draft.must_have.length ? '' : 'e.g. Laravel'}
                   data={config.technology_names ?? []}
                   value={draft.must_have}
@@ -645,7 +649,7 @@ function ScoutForm({ config }: { config: Scout }) {
                       color={COLOR}
                       onClick={() => update({ must_have: [...draft.must_have, ...suggested] })}
                     >
-                      Add to Must use
+                      Add to {stackLabel}
                     </Button>
                   </Group>
                 )}
@@ -696,7 +700,7 @@ function ScoutForm({ config }: { config: Scout }) {
               <Stack gap={6}>
                 <TagsInput
                   label="Titles to search under"
-                  description="Phrases a job title might use, each matched exactly. Press Enter to add one. With a Must use list, these rank matching titles first; without one, a title must name one of them (or, with none picked, one Scout read from your baselines)."
+                  description={`Press Enter to add one. A job's title must have every word of one of these, in any order, or name something on your ${stackLabel} list. Level words don't count, and developer means the same as engineer. With none picked, Scout uses titles it read from your baselines.`}
                   placeholder={draft.title_families.length ? '' : 'e.g. solutions engineer'}
                   value={draft.title_families}
                   onChange={(values) => update({ title_families: cleanTitlePhrases(values) })}
@@ -818,7 +822,7 @@ function ScoutForm({ config }: { config: Scout }) {
 
               <Stack gap={6}>
                 <Text size="sm" fw={500}>
-                  How close a fit
+                  How strict
                 </Text>
                 <SegmentedControl
                   data={FITS.map(({ value, label }) => ({ value, label }))}
@@ -829,8 +833,8 @@ function ScoutForm({ config }: { config: Scout }) {
                   fullWidth
                 />
                 <Text size="xs" c="dimmed">
-                  {fitHint} This is about your gaps, never the stack: Must use stays strict. Each
-                  lead is marked a strong fit, a good fit or a stretch.
+                  {fitHint} Titles, Rule out and Levels apply either way. Each lead is marked a
+                  strong fit, a good fit or a stretch.
                 </Text>
               </Stack>
 

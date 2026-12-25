@@ -133,6 +133,10 @@ the paste is checked by, so the two always agree.
 The run stops at the lead target, the screen limit (`max_pages`), the time limit or the run's dollar
 ceiling. Before each model call, the run checks it can afford that call plus one verify.
 
+The scan reads the catalog in batches of 500 and keeps only the jobs that pass the gate, so its
+memory doesn't grow with the catalog. There is one Scout worker, so when it starts again after
+stopping mid-run, it fails that run at once.
+
 ## Code gate
 
 A job is left out, in this order, with each reason counted in the run's notes:

@@ -3,6 +3,7 @@
 The engine (app.scout.engine) is the only one now, and reads the whole catalog, not just a
 profile's list (docs/scout_spec.md)."""
 
+import gc
 import importlib.util
 import json
 import threading
@@ -1106,6 +1107,37 @@ def test_a_wide_net_ranks_the_stack_but_leaves_nothing_out_for_it(client, sessio
         assert order == ["Senior Software Engineer"]
         assert result.leads == []
         assert result.funnel.turned_down == {"stack": 1}
+
+
+def test_the_scan_reads_in_batches_and_lets_go_of_jobs_it_leaves_out(
+    client, session_factory, monkeypatch
+):
+    """Holding every posting a wide net matches ran the worker out of memory."""
+    monkeypatch.setattr(engine, "_SCAN_BATCH", 2)
+    with session_factory() as db:
+        user, profile = _owner(db)
+        for number in range(5):
+            _job(db, user, profile, f"fits{number}", "Software Engineer")
+            _job(db, user, profile, f"other{number}", "Account Executive")
+        db.commit()
+        user_id, profile_id = user.id, profile.id
+    held = []
+
+    with session_factory() as db:
+        left_out = engine._Run._left_out
+
+        def watched(run, *args):
+            gc.collect()
+            held.append(sum(isinstance(item, CatalogJob) for item in db.identity_map.values()))
+            return left_out(run, *args)
+
+        monkeypatch.setattr(engine._Run, "_left_out", watched)
+        payload = _payload(title_families=["software engineer"], fit_mode="wide")
+        result = run_companies(db, user_id, profile_id, payload, _stages(), TODAY)
+    assert len(result.leads) == 5
+    assert result.funnel.scanned == 10
+    # The five that fit, and at most the batch being read and the one before it.
+    assert max(held) < 10
 
 
 SHEET = """# Facts

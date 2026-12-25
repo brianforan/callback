@@ -5,6 +5,8 @@ profile's list (docs/scout_spec.md)."""
 
 import importlib.util
 import json
+import threading
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -34,7 +36,9 @@ from app.models import (
     utcnow,
 )
 from app.profiles import default_profile
-from app.scout.engine import CompanyStages, run_companies, states_named
+from app.scout import engine
+from app.scout.engine import JUDGED_AT_ONCE, CompanyStages, run_companies, states_named
+from app.scout.judgment_memory import Memory, text_key
 from app.scout.limits import (
     OLD_TITLE_PHRASES,
     default_limits,
@@ -83,6 +87,18 @@ def _job(db, user, profile, token, title, *, text=LARAVEL, read=True, **changes)
     add_to_profile(db, user.id, profile.id, job.company_id, ProfileCompanyOrigin.LEAD)
     db.flush()
     return job
+
+
+@pytest.fixture(autouse=True)
+def one_at_a_time(monkeypatch):
+    """Postings go to the judge one at a time, so a test can check the order they went in."""
+    monkeypatch.setattr(engine, "JUDGED_AT_ONCE", 1)
+
+
+@pytest.fixture
+def six_at_once(one_at_a_time, monkeypatch):
+    """As a real run does it."""
+    monkeypatch.setattr(engine, "JUDGED_AT_ONCE", JUDGED_AT_ONCE)
 
 
 def _payload(**changes):
@@ -2127,6 +2143,209 @@ def test_a_run_counts_what_it_left_unread(client, session_factory):
             1,
         )
         _adds_up(result.funnel)
+
+
+class SlowJudge(Judge):
+    """A judge that takes a moment, and keeps count of the postings it has at once."""
+
+    def __init__(self, seconds=0.03):
+        super().__init__()
+        self.seconds = seconds
+        self.lock = threading.Lock()
+        self.now = []
+        self.together = []
+
+    def __call__(self, payload):
+        posting = payload["posting"]
+        with self.lock:
+            self.now.append(posting)
+            self.together.append([(item["company"], item["title"]) for item in self.now])
+        time.sleep(self.seconds)
+        with self.lock:
+            self.now.remove(posting)
+            return super().__call__(payload)
+
+
+def _many(db, user, profile, count, **changes):
+    for index in range(count):
+        _job(db, user, profile, f"co{index}", f"Laravel Engineer {index}", **changes)
+    db.commit()
+
+
+def test_six_postings_are_judged_at_once_after_the_first(client, session_factory, six_at_once):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 14)
+        judge = SlowJudge()
+        result = run_companies(db, user.id, profile.id, _payload(), _stages(judge), TODAY)
+        sizes = [len(names) for names in judge.together]
+        # The first goes alone, so the rest find the fact sheet in the prompt cache.
+        assert sizes[:2] == [1, 1]
+        assert max(sizes) == JUDGED_AT_ONCE == 6
+        assert (len(result.leads), result.stop_code) == (14, "finished")
+        assert result.cost_usd == pytest.approx(14 * 0.002)
+        # Every verdict was saved, though the answers came back on other threads.
+        assert len(db.scalars(select(JobJudgment)).all()) == 14
+        _adds_up(result.funnel)
+
+
+def test_leads_already_out_when_the_target_is_reached_still_count(
+    client, session_factory, six_at_once
+):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 20)
+        limits = {**_payload()["limits"], "target_leads": 2}
+        result = run_companies(
+            db, user.id, profile.id, _payload(limits=limits), _stages(SlowJudge()), TODAY
+        )
+        assert result.stop_code == "target_reached"
+        assert 2 <= len(result.leads) <= 2 + JUDGED_AT_ONCE - 1
+        _adds_up(result.funnel)
+
+
+def test_two_listings_of_one_job_are_never_judged_together(client, session_factory, six_at_once):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "first", "Laravel Engineer")
+        for number, place in enumerate(("Austin, TX", "Denver, CO", "Boston, MA")):
+            record_listing(
+                db,
+                CatalogListing(
+                    source="greenhouse",
+                    url=f"https://job-boards.greenhouse.io/acme/jobs/{number + 1}",
+                    company="Acme",
+                    title="Laravel Developer",
+                    text=LARAVEL,
+                    location=place,
+                ),
+            )
+        db.commit()
+        assert len(db.scalars(select(CatalogJob)).all()) == 4
+
+        class No(SlowJudge):
+            def __call__(self, payload):
+                answer = super().__call__(payload)
+                answer["judgment"].update(keep=False, fit="none")
+                return answer
+
+        judge = No()
+        result = run_companies(db, user.id, profile.id, _payload(), _stages(judge), TODAY)
+        assert all(len(set(names)) == len(names) for names in judge.together)
+        # Its first no answers for the other two.
+        assert (result.funnel.judged, result.funnel.repeats) == (2, 2)
+        _adds_up(result.funnel)
+
+
+def test_postings_out_together_never_pass_the_ceiling_or_the_check_limit(
+    client, session_factory, six_at_once
+):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 20)
+
+        def verify(payload):
+            return {**Judge()(payload), "cost_usd": 0.02}
+
+        stages = CompanyStages(
+            judge=SlowJudge(),
+            verify=verify,
+            same_company=lambda payload: {"cost_usd": 0.0, "answers": []},
+        )
+        payload = _payload(budget_usd=0.1)
+        result = run_companies(db, user.id, profile.id, payload, stages, TODAY)
+        # Four postings at 2.2 cents fit under ten cents, and a fifth wouldn't.
+        assert (result.stop_code, len(result.leads)) == ("budget", 4)
+        assert result.cost_usd <= 0.1
+        _adds_up(result.funnel)
+
+        limits = {**_payload()["limits"], "max_pages": 7}
+        result = run_companies(
+            db, user.id, profile.id, _payload(limits=limits), _stages(SlowJudge()), TODAY
+        )
+        assert (result.stop_code, result.pages) == ("max_pages", 7)
+        _adds_up(result.funnel)
+
+
+def test_a_moments_outage_doesnt_end_a_run_but_a_lasting_one_does(
+    client, session_factory, six_at_once
+):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 40)
+
+        class Flaky(SlowJudge):
+            def __init__(self, broken):
+                super().__init__()
+                self.broken = broken
+                self.asked = 0
+
+            def __call__(self, payload):
+                with self.lock:
+                    self.asked += 1
+                    asked = self.asked
+                if asked in self.broken:
+                    time.sleep(self.seconds)
+                    raise TailorUnavailable("The judge is down.")
+                return super().__call__(payload)
+
+        limits = {**_payload()["limits"], "max_pages": 12, "target_leads": 60}
+        # Six postings out together fail together: one failure, not six in a row.
+        judge = Flaky(range(2, 8))
+        result = run_companies(
+            db, user.id, profile.id, _payload(limits=limits), _stages(judge), TODAY
+        )
+        assert (result.stop_code, result.funnel.failed) == ("max_pages", 6)
+        _adds_up(result.funnel)
+
+        judge = Flaky(range(2, 100))
+        result = run_companies(db, user.id, profile.id, _payload(), _stages(judge), TODAY)
+        assert result.stop_code == "model_error"
+        assert result.funnel.judged == 1
+        assert result.funnel.unread > 0
+        _adds_up(result.funnel)
+
+
+def test_jobs_never_judged_go_before_ones_turned_down_under_other_settings(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Laravel Engineer", posted_on=TODAY)
+        db.commit()
+
+        def no(payload):
+            answer = Judge()(payload)
+            answer["judgment"].update(keep=False, fit="none")
+            return answer
+
+        def titles(description, judge=None):
+            judge = judge or Judge()
+            payload = _payload(must_have=["Laravel"], description=description)
+            result = run_companies(db, user.id, profile.id, payload, _stages(judge), TODAY)
+            notes = " ".join(step.detail for step in result.steps)
+            return [page["title"] for page in getattr(judge, "calls", [])], notes
+
+        titles("First idea", no)
+        # Newest first would put the rejected job ahead of this older one.
+        _job(db, user, profile, "globex", "Laravel Developer", posted_on=TODAY - timedelta(days=9))
+        db.commit()
+        order, notes = titles("Second idea")
+        assert order == ["Laravel Developer", "Laravel Engineer"]
+        assert "1 turned down before, under other settings, go last." in notes
+
+        # Kept the last time it was judged, so it's no longer one that was turned down.
+        order, notes = titles("Third idea")
+        assert order == ["Laravel Engineer", "Laravel Developer"]
+        assert "go last" not in notes
+
+
+def test_a_changed_posting_counts_as_never_judged(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        job = _job(db, user, profile, "acme", "Laravel Engineer")
+        memory = Memory(verdicts={}, other_rejections={job.id: text_key(job)})
+        assert memory.turned_down_before(job)
+        job.text = job.text + " Now with a new team."
+        assert not memory.turned_down_before(job)
 
 
 def test_an_empty_run_still_has_counts(client, session_factory):

@@ -149,6 +149,8 @@ class Memory:
     words: set[str] = field(default_factory=set)
     # Levels the user keeps turning down as the wrong level. The code gate leaves them out.
     levels: frozenset[PostingLevel] = frozenset()
+    # Jobs whose latest verdict, under any other brief, was no, with the text it was about.
+    other_rejections: dict[uuid.UUID, str] = field(default_factory=dict)
     counts: Counter[str] = field(default_factory=Counter)
     skipped_places: Counter[str] = field(default_factory=Counter)
     skipped_words: Counter[str] = field(default_factory=Counter)
@@ -181,6 +183,11 @@ class Memory:
             self.skipped_words.update(hits)
             return True
         return False
+
+    def turned_down_before(self, job: CatalogJob) -> bool:
+        """Whether this posting, unchanged, was last turned down under other settings."""
+        rejected = self.other_rejections.get(job.id)
+        return rejected is not None and rejected == text_key(job)
 
     def reset_counts(self) -> None:
         """Forget what was counted, before the catalog is scanned again in the same run."""
@@ -338,6 +345,16 @@ def load_memory(
         if count >= WORD_REJECTIONS and not word_yes[word] and word not in (protected or set())
     }
     memory.levels = _learned_levels(db, profile_id)
+    for other in db.scalars(
+        select(JobJudgment)
+        .where(JobJudgment.profile_id == profile_id, JobJudgment.brief_key != key)
+        .order_by(JobJudgment.judged_at, JobJudgment.id)
+    ):
+        # The latest verdict on a job replaces its earlier ones.
+        if _rejected(other):
+            memory.other_rejections[other.catalog_job_id] = other.text_key
+        else:
+            memory.other_rejections.pop(other.catalog_job_id, None)
     return memory
 
 

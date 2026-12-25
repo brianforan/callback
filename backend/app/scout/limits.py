@@ -96,7 +96,8 @@ LIMITS: tuple[LimitSpec, ...] = (
     LimitSpec(
         key="target_leads",
         label="Stop after this many good leads",
-        help="The run ends as soon as it has this many jobs that fit. Fewer leads, cheaper run.",
+        help="The run starts no more checks once it has this many jobs that fit, and finishes "
+        "the few it's on, so it can end up to five over. Fewer leads, cheaper run.",
         unit="leads",
         minimum=1,
         maximum=25,

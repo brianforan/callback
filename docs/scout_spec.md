@@ -2,7 +2,7 @@
 
 Status: spec, built 2026-11-06 in one pass (chunks 1 to 4). Chunk 5 is not built. Credits
 replaced by a daily run cap, and settings moved to `app_config`, 2026-11-09 (built). Breadth and
-daily picks (chunks 6 to 10) specified 2026-12-25, chunks 6 and 7 built: where that section differs
+daily picks (chunks 6 to 10) specified 2026-12-25, chunks 6 to 8 built: where that section differs
 from the rest of this file, it describes what replaces it.
 
 Called SmartSearch until 2026-11-09, when it was renamed Scout everywhere but the database: the
@@ -307,7 +307,7 @@ limit" instead of a count for them.
 
 ## Breadth and daily picks
 
-Specified 2026-12-25. Built: Breadth, Titles, Place and "What a run records".
+Specified 2026-12-25. Built: everything here but the daily picks.
 
 ### Why
 
@@ -398,8 +398,12 @@ judge.
 - A model call starts only if the run can afford it on top of the calls already in flight. At a
   limit nothing new starts, and calls in flight finish and count, so a run can end up to five
   leads over its target.
-- Jobs this profile has never been judged on go first. Jobs turned down under another brief, with
-  the same text, go after them.
+- The first posting goes alone: its answer puts the fact sheet in the model's prompt cache for the
+  rest, and says what a call really costs.
+- Three failures in a row still stop a run. Calls that were out together and failed together count
+  as one, so a moment's outage doesn't end it.
+- Jobs this profile has never been judged on go first. Jobs whose latest verdict, under another
+  brief, was no, with the same text, go after them. The run's notes say how many.
 
 ### What a run records
 
@@ -488,7 +492,7 @@ queued per day.
    route, scoped tokens and `make scout-runs`. Migration 0047.
 7. Built 2026-12-25: breadth, the title rule and place settled by code, with the form's labels and
    the text of Copy format.
-8. Not built: judging six at once, and never-judged jobs first.
+8. Built 2026-12-25: judging six at once, and never-judged jobs first.
 9. Not built: daily picks in the worker. `kind`, `daily_picks`, `scout_picks` and the ceiling.
    Migration 0048.
 10. Not built: Today's picks and its switch on the Scout page.

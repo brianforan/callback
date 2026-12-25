@@ -13,8 +13,9 @@ A run, in order:
    scan runs again.
 5. Refresh: the boards behind the first candidates are read again when stale, so closed jobs
    drop out before anything is paid to judge them.
-6. Screen and verify: Haiku judges one posting per call; each one it keeps gets a second look
-   from Sonnet. A lead is kept only when both keep it. Briefs are written when asked for.
+6. Screen and verify, six postings at once: Haiku judges one posting per call; each one it keeps
+   gets a second look from Sonnet. A lead is kept only when both keep it. Briefs are written when
+   asked for.
 
 Every verdict is remembered per profile, and what the judge read from a posting alone (its level,
 whether the US can hire) is stored on the shared catalog job for every later run.
@@ -26,7 +27,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
@@ -121,6 +122,8 @@ SHORT_FACTOR = 3
 REFRESH_JOBS = 120
 REFRESH_COMPANIES = 40
 _READS_AT_ONCE = 8
+# Postings judged at once. Each is one model call at a time.
+JUDGED_AT_ONCE = 6
 _READ_ERRORS = (FeedGone, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError)
 # Costs guessed for a model call before one has been made, in US dollars.
 _FIRST_SCREEN_USD = 0.01
@@ -260,6 +263,24 @@ class _Candidate:
     @property
     def past_leads(self) -> int:
         return (self.listed.leads or 0) if self.listed is not None else 0
+
+    @property
+    def twin(self) -> tuple[uuid.UUID, str]:
+        """The same for every listing of one job."""
+        return (self.job.company_id, self.job.title_key)
+
+
+@dataclass
+class _Asked:
+    """A posting out with the judge."""
+
+    candidate: _Candidate
+    page: dict[str, Any]
+    name: str
+    # The run's failures in a row when it was sent.
+    failures_before: int
+    # Kept by the screen, and out for its second look.
+    verifying: bool = False
 
 
 def _spread(candidates: list[_Candidate]) -> list[_Candidate]:
@@ -758,7 +779,14 @@ class _Run:
         }
         self.funnel.remembered = dict(self.memory.counts) if self.memory is not None else {}
         self.funnel.queued = len(candidates)
-        return _spread(candidates)
+        if self.memory is None:
+            return _spread(candidates)
+        # Jobs turned down under other settings are worth another look, but only after the ones
+        # this profile has never had judged.
+        again = [item for item in candidates if self.memory.turned_down_before(item.job)]
+        self.counts["again"] = len(again)
+        seen = {item.job.id for item in again}
+        return _spread([item for item in candidates if item.job.id not in seen]) + _spread(again)
 
     def _left_out(
         self,
@@ -865,10 +893,12 @@ class _Run:
             if self.counts[key]
         ]
         reasons = "; ".join(left_out)
+        again = self.counts["again"]
+        last = f" {again} turned down before, under other settings, go last." if again else ""
         self.tally.step(
             "note",
             f"{self.counts['scanned']} open jobs in the catalog could match, "
-            f"{len(candidates)} to check{f' ({reasons})' if reasons else ''}.",
+            f"{len(candidates)} to check{f' ({reasons})' if reasons else ''}.{last}",
         )
 
     def _discover(self, found: int) -> bool:
@@ -956,116 +986,173 @@ class _Run:
         return still_open
 
     def _judge_all(self, candidates: list[_Candidate], key: str) -> tuple[str, str] | None:
-        """Screen, then verify, each candidate in turn until a limit stops the run."""
+        """Screen, then verify, the candidates in order, several at once, until a limit stops
+        the run. Only the model calls run on other threads. At a limit nothing new starts, and
+        the postings already begun are finished and counted."""
+        waiting = list(candidates)
+        out: dict[Future[dict[str, Any]], _Asked] = {}
         failures = 0
-        learned = self.memory.levels if self.memory is not None else frozenset()
-        relocation = self.payload.get("relocation") or "none"
-        wanted_modes = self.payload.get("work_modes") or []
-        for index, candidate in enumerate(candidates):
-            # What the last posting taught (its facts on the shared catalog job, the verdict) is
-            # committed before the next model call. Held to the end, those catalog rows stayed
-            # locked for the whole run, and a board search recording the same jobs waited
-            # minutes, then deadlocked with this run recording its leads.
-            self.db.commit()
-            if len(self.leads) >= self.target:
-                found = f"Found {len(self.leads)} leads, the number you asked for."
-                return ("target_reached", found)
-            if self.checked >= self.max_checks:
-                return (
-                    "max_pages",
-                    f"Checked {self.checked} postings, the limit, with "
-                    f"{len(candidates) - index} more left.",
-                )
-            if self.clock() - self.started >= self.time_limit:
-                minutes = self.limits["max_minutes"]
-                return ("time_limit", f"Reached the {minutes}-minute time limit.")
-            if self.tally.spent + self._next_cost() > self.budget:
-                return ("budget", f"Reached this run's spending ceiling (${self.budget:.2f}).")
-            self.funnel.unread = len(candidates) - index - 1
-            twin = (candidate.job.company_id, candidate.job.title_key)
-            if self.memory is not None and twin in self.memory.twin_rejections:
+        with ThreadPoolExecutor(max_workers=JUDGED_AT_ONCE) as pool:
+            while True:
+                stopped = self._limit_reached(list(out.values()), len(waiting), failures)
+                # The first posting goes alone: its answer puts the fact sheet in the model's
+                # prompt cache for the rest, and says what a call really costs.
+                room = JUDGED_AT_ONCE if self.checked else 1
+                if stopped is None and len(out) < room:
+                    candidate = self._next_candidate(waiting, list(out.values()))
+                    if candidate is not None:
+                        asked = self._begin(candidate, failures)
+                        out[self._send(pool, asked)] = asked
+                        continue
+                self.funnel.unread = len(waiting)
+                if not out:
+                    return stopped
+                done, _ = wait(out, return_when=FIRST_COMPLETED)
+                # In the order they were sent, so the same answers give the same report.
+                for future in [sent for sent in out if sent in done]:
+                    asked = out.pop(future)
+                    judgment = self._answer(future, asked)
+                    if judgment is not None:
+                        failures = 0 if failures < _MAX_FAILURES_IN_A_ROW else failures
+                    elif not asked.verifying and asked.failures_before == failures:
+                        # Calls that were out together and failed together count once.
+                        failures += 1
+                    second_look = self._decide(asked, judgment, key)
+                    # What this posting taught (its facts on the shared catalog job, the verdict)
+                    # is committed before waiting on another model call. Held to the end, those
+                    # catalog rows stayed locked for the whole run, and a board search recording
+                    # the same jobs waited minutes, then deadlocked with this run recording its
+                    # leads.
+                    self.db.commit()
+                    if second_look:
+                        asked.verifying = True
+                        out[self._send(pool, asked)] = asked
+
+    def _limit_reached(
+        self, out: list[_Asked], waiting: int, failures: int
+    ) -> tuple[str, str] | None:
+        """Why no other posting may start now, counting the ones being judged. A limit that only
+        those would reach can pass once they answer, so the run ends on one when none is out."""
+        if failures >= _MAX_FAILURES_IN_A_ROW:
+            return ("model_error", "The judge failed several times in a row.")
+        if not waiting:
+            return None
+        if len(self.leads) >= self.target:
+            return ("target_reached", f"Found {len(self.leads)} leads, the number you asked for.")
+        if self.checked + sum(not asked.verifying for asked in out) >= self.max_checks:
+            return (
+                "max_pages",
+                f"Checked {self.checked} postings, the limit, with {waiting} more left.",
+            )
+        if self.clock() - self.started >= self.time_limit:
+            minutes = self.limits["max_minutes"]
+            return ("time_limit", f"Reached the {minutes}-minute time limit.")
+        promised = sum(self._cost_left(asked.verifying) for asked in out)
+        if self.tally.spent + promised + self._cost_left() > self.budget:
+            return ("budget", f"Reached this run's spending ceiling (${self.budget:.2f}).")
+        return None
+
+    def _next_candidate(self, waiting: list[_Candidate], out: list[_Asked]) -> _Candidate | None:
+        """Take the first posting that can be judged now. One listed twice waits for its other
+        listing's answer, and is dropped when that was turned down."""
+        judging = {asked.candidate.twin for asked in out}
+        rejected = self.memory.twin_rejections if self.memory is not None else set()
+        index = 0
+        while index < len(waiting):
+            candidate = waiting[index]
+            if self.memory is not None and candidate.twin in rejected:
                 # The same job, posted elsewhere, was turned down earlier in this run.
                 self.memory.counts["twin"] += 1
                 self.funnel.repeats += 1
-                continue
-            name = f"{candidate.company.name}, {candidate.job.title}"
-            settled = _place_settled(relocation, wanted_modes, candidate.job)
-            page = _page(candidate.job, candidate.company, settled)
-            judgment = self._ask("judge", self.stages.judge, page, name)
-            if judgment is None:
-                self.funnel.failed += 1
-                failures += 1
-                if failures >= _MAX_FAILURES_IN_A_ROW:
-                    return ("model_error", "The judge failed several times in a row.")
-                continue
-            failures = 0
-            self.checked += 1
-            store_facts(candidate.job, judgment)
-            against, reason = decide(self.spec, judgment, learned)
-            if against is None and self.stages.verify is not None:
-                verified = self._ask("verify", self.stages.verify, page, name)
-                if verified is None:
-                    # Unverified, so not kept; the screen's verdict isn't remembered either.
-                    self.turned_down["unverified"] += 1
-                    self.tally.step("skipped", f"{name}: couldn't get a second look this time.")
-                    continue
-                judgment = {**verified, "verified": True}
-                store_facts(candidate.job, judgment)
-                against, reason = decide(self.spec, judgment, learned)
-                if against is not None:
-                    against = "verify"
-            keep = against is None
-            judgment = {**judgment, "keep": keep}
-            if self.memory is not None and self.profile_id is not None:
-                remember(
-                    self.db,
-                    self.user_id,
-                    self.profile_id,
-                    self.run_id,
-                    candidate.job,
-                    key,
-                    judgment,
-                )
-            if against is not None:
-                self.turned_down[against] += 1
-                self.tally.step("skipped", f"{name}: {reason}")
-                if self.memory is not None:
-                    self.memory.note_rejection(candidate.job, bool(judgment.get("location_ok")))
-                continue
-            if judgment.get("agency") and self.payload.get("agency_mode") == "skip":
-                self.turned_down["agency"] += 1
-                self.tally.step("skipped", f"{name}: posted by an agency, {judgment['agency']}")
-                continue
-            self.leads.append(_lead(page, candidate.job, judgment))
-            fit = f"a {judgment['fit']} fit. {judgment.get('work_match') or ''}".strip()
-            self.tally.step("lead", f"{name}: {fit}")
-        self.db.commit()
+                del waiting[index]
+            elif candidate.twin in judging:
+                index += 1
+            else:
+                return waiting.pop(index)
         return None
 
-    def _next_cost(self) -> float:
-        """What the next posting could cost: a screen, and a verify if it's kept."""
-        cost = self.tally.last.get("judge", _FIRST_SCREEN_USD)
-        if self.stages.verify is not None:
-            cost += self.tally.last.get("verify", _FIRST_VERIFY_USD)
-        return cost
+    def _begin(self, candidate: _Candidate, failures: int) -> _Asked:
+        settled = _place_settled(
+            self.payload.get("relocation") or "none",
+            self.payload.get("work_modes") or [],
+            candidate.job,
+        )
+        return _Asked(
+            candidate=candidate,
+            page=_page(candidate.job, candidate.company, settled),
+            name=f"{candidate.company.name}, {candidate.job.title}",
+            failures_before=failures,
+        )
 
-    def _ask(
-        self, stage: str, call: Stage, page: dict[str, Any], name: str
-    ) -> dict[str, Any] | None:
-        """One judge call, counted against the run. None when it failed."""
+    def _send(self, pool: ThreadPoolExecutor, asked: _Asked) -> Future[dict[str, Any]]:
+        call = self.stages.judge
+        if asked.verifying and self.stages.verify is not None:
+            call = self.stages.verify
+        return pool.submit(call, {"brief": self.brief, "posting": asked.page})
+
+    def _answer(self, future: Future[dict[str, Any]], asked: _Asked) -> dict[str, Any] | None:
+        """One judge call's answer, counted against the run. None when it failed."""
+        stage = "verify" if asked.verifying else "judge"
         try:
-            answer = call({"brief": self.brief, "posting": page})
+            answer = future.result()
         except TailorUnavailable as exc:
             self.tally.add_failed(stage, exc)
-            what = "judge" if stage == "judge" else "double-check"
-            self.tally.step("error", f"Couldn't {what} {name}: {exc}")
+            what = "double-check" if asked.verifying else "judge"
+            self.tally.step("error", f"Couldn't {what} {asked.name}: {exc}")
             return None
         self.tally.add(stage, answer)
         judgment = dict(answer["judgment"])
         # They'd move there, but a posting can still refuse to hire anyone from the US.
-        if page["place_settled"] and judgment.get("us_hireable") != "no":
+        if asked.page["place_settled"] and judgment.get("us_hireable") != "no":
             judgment["location_ok"] = True
         return judgment
+
+    def _decide(self, asked: _Asked, judgment: dict[str, Any] | None, key: str) -> bool:
+        """Act on one answer: turn the posting down, keep it as a lead, or return True to ask
+        for a second look first."""
+        name, job = asked.name, asked.candidate.job
+        if judgment is None:
+            if asked.verifying:
+                # Unverified, so not kept; the screen's verdict isn't remembered either.
+                self.turned_down["unverified"] += 1
+                self.tally.step("skipped", f"{name}: couldn't get a second look this time.")
+            else:
+                self.funnel.failed += 1
+            return False
+        if not asked.verifying:
+            self.checked += 1
+        store_facts(job, judgment)
+        learned = self.memory.levels if self.memory is not None else frozenset()
+        against, reason = decide(self.spec, judgment, learned)
+        if asked.verifying:
+            judgment["verified"] = True
+            against = "verify" if against is not None else None
+        elif against is None and self.stages.verify is not None:
+            return True
+        judgment["keep"] = against is None
+        if self.memory is not None and self.profile_id is not None:
+            remember(self.db, self.user_id, self.profile_id, self.run_id, job, key, judgment)
+        if against is not None:
+            self.turned_down[against] += 1
+            self.tally.step("skipped", f"{name}: {reason}")
+            if self.memory is not None:
+                self.memory.note_rejection(job, bool(judgment.get("location_ok")))
+            return False
+        if judgment.get("agency") and self.payload.get("agency_mode") == "skip":
+            self.turned_down["agency"] += 1
+            self.tally.step("skipped", f"{name}: posted by an agency, {judgment['agency']}")
+            return False
+        self.leads.append(_lead(asked.page, job, judgment))
+        fit = f"a {judgment['fit']} fit. {judgment.get('work_match') or ''}".strip()
+        self.tally.step("lead", f"{name}: {fit}")
+        return False
+
+    def _cost_left(self, verifying: bool = False) -> float:
+        """What a posting could still cost: a screen unless it had one, and a verify."""
+        cost = 0.0 if verifying else self.tally.last.get("judge", _FIRST_SCREEN_USD)
+        if self.stages.verify is not None:
+            cost += self.tally.last.get("verify", _FIRST_VERIFY_USD)
+        return cost
 
     def _settle_pairs(self, company_ids: set[uuid.UUID]) -> None:
         """Check queued company pairs that involve this run's companies, charged to this run."""

@@ -117,6 +117,21 @@ docker compose exec api python -m app.cli set-plan --email you@example.com --pla
 
 One request stores an application with its posting and resume. `GET /api/intake/applications` describes the fields with an example, and `POST /api/intake/applications` stores everything together, or nothing if it fails. `make token EMAIL=you@example.com` saves an API token for it to `~/.config/callback/env`.
 
+## Export Scout runs
+
+`make scout-runs` saves your last 50 Scout runs to `inbox/scout-runs.json`: each run's settings, its steps, its leads, and counts of where its jobs went. It reads the address and an API token from `~/.config/callback/scout-read.env`:
+
+```
+CALLBACK_API_URL=https://callback.example.com
+CALLBACK_API_TOKEN=the token
+```
+
+Make a token that can do nothing else:
+
+```bash
+docker compose exec api python -m app.cli create-token --email you@example.com --name scout-read --scope scout_read
+```
+
 ## Stack
 
 | Layer | Choice |

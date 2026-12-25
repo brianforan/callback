@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 
 from app.app_config import daily_limit, get_value
-from app.deps import CurrentProfile, CurrentUser, Db
+from app.deps import CurrentProfile, CurrentUser, Db, ScoutReader
 from app.models import (
     Application,
     Profile,
@@ -32,6 +32,7 @@ from app.schemas import (
     ScoutLimitRangeOut,
     ScoutOut,
     ScoutReportOut,
+    ScoutRunExport,
     ScoutRunOut,
     ScoutRunStart,
     ScoutSettingsIn,
@@ -72,6 +73,7 @@ router = APIRouter(prefix="/api/scout", tags=["scout"])
 
 _ACTIVE = (TailorStatus.QUEUED.value, TailorStatus.RUNNING.value)
 _RUNS_SHOWN = 20
+_RUNS_EXPORTED = 50
 
 
 def _midnight(now: datetime) -> datetime:
@@ -293,6 +295,8 @@ def _run_out(run: ScoutRun) -> ScoutRunOut:
         stop_message=run.stop_message,
         leads=[ScoutLeadOut.model_validate(lead) for lead in run.leads or []],
         steps=[ScoutStep.model_validate(step) for step in run.steps or []],
+        settings=settings,
+        funnel=run.funnel,
         created_at=run.created_at,
         started_at=run.started_at,
         finished_at=run.finished_at,
@@ -404,6 +408,19 @@ def list_runs(user: CurrentUser, profile: CurrentProfile, db: Db) -> list[ScoutR
         .limit(_RUNS_SHOWN)
     ).all()
     return [_run_out(run) for run in runs]
+
+
+# Before /runs/{run_id}, which would take "export" for a run's id.
+@router.get("/runs/export", response_model=list[ScoutRunExport])
+def export_runs(user: ScoutReader, db: Db) -> list[ScoutRunExport]:
+    """The user's latest runs across every profile, for reading outside the app."""
+    runs = db.scalars(
+        select(ScoutRun)
+        .where(ScoutRun.user_id == user.id)
+        .order_by(ScoutRun.created_at.desc(), ScoutRun.id.desc())
+        .limit(_RUNS_EXPORTED)
+    ).all()
+    return [ScoutRunExport(**_run_out(run).model_dump(), profile_id=run.profile_id) for run in runs]
 
 
 @router.get("/runs/{run_id}", response_model=ScoutRunOut)

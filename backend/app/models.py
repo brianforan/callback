@@ -156,14 +156,27 @@ class AppConfig(Base):
     )
 
 
+class TokenScope(StrEnum):
+    """What an API token may do: anything its user can, or only read the user's Scout runs."""
+
+    FULL = "full"
+    SCOUT_READ = "scout_read"
+
+
 class ApiToken(Base):
     __tablename__ = "api_tokens"
-    __table_args__ = (UniqueConstraint("token_hash", name="uq_api_tokens_token_hash"),)
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_api_tokens_token_hash"),
+        CheckConstraint("scope IN ('full', 'scout_read')", name="ck_api_tokens_scope"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     name: Mapped[str] = mapped_column(String(80))
     token_hash: Mapped[str] = mapped_column(String(64))
+    scope: Mapped[str] = mapped_column(
+        String(20), default=TokenScope.FULL.value, server_default=TokenScope.FULL.value
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -737,6 +750,9 @@ class ScoutRun(Base):
     leads: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     # What the agent did, in order: searches, results, pages, leads kept or refused, the stop.
     steps: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, server_default="[]")
+    # Where the run's jobs went, as counts (schemas.ScoutFunnel). None for a run that failed or
+    # that was made before counts were kept.
+    funnel: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # US dollars by part (input, output, cache_write, cache_read, web_search), as tailor priced it.
     cost_breakdown: Mapped[dict[str, float]] = mapped_column(
         JSON, default=dict, server_default="{}"

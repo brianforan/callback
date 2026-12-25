@@ -1811,3 +1811,117 @@ def test_the_stack_and_levels_are_part_of_the_brief():
     assert brief_key(_payload(must_have=["Django"])) != brief_key(_payload())
     assert brief_key(_payload(levels=["senior"])) != brief_key(_payload())
     assert brief_key(_payload(rule_out=["Java"])) != brief_key(_payload())
+
+
+def _adds_up(funnel):
+    """Every job is counted once at each stage, so a count can't quietly go missing."""
+    assert funnel.scanned == (
+        sum(funnel.left_out.values()) + sum(funnel.remembered.values()) + funnel.queued
+    )
+    assert funnel.queued == (
+        funnel.closed + funnel.repeats + funnel.failed + funnel.judged + funnel.unread
+    )
+    assert funnel.judged == sum(funnel.turned_down.values()) + funnel.kept
+
+
+def test_a_run_counts_where_every_job_went(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        for token, title in (
+            ("acme", "Laravel Engineer"),
+            ("globex", "Laravel Place"),
+            ("initech", "Laravel Stack"),
+            ("hooli", "Laravel Level"),
+            ("umbrella", "Laravel Work"),
+            ("stark", "Laravel Verify"),
+            ("wayne", "Laravel Unverified"),
+            ("wonka", "Laravel Agency"),
+            ("cyberdyne", "Laravel Broken"),
+        ):
+            _job(db, user, profile, token, title)
+        _job(db, user, profile, "oscorp", "Laravel Abroad", location="Berlin, Germany")
+        _job(db, user, profile, "tyrell", "Laravel Old", posted_on=TODAY - timedelta(days=40))
+        db.commit()
+        changes = {
+            "Laravel Place": {"location_ok": False},
+            "Laravel Stack": {"stack_ok": False},
+            "Laravel Level": {"posting_level": "intern"},
+            "Laravel Work": {"keep": False, "fit": "none"},
+            "Laravel Agency": {"agency": "Robert Half"},
+        }
+
+        def screen(payload):
+            title = payload["posting"]["title"]
+            if title == "Laravel Broken":
+                raise TailorUnavailable("The judge is down.")
+            answer = Judge()(payload)
+            answer["judgment"].update(changes.get(title, {}))
+            return answer
+
+        def verify(payload):
+            title = payload["posting"]["title"]
+            if title == "Laravel Unverified":
+                raise TailorUnavailable("The judge is down.")
+            answer = screen(payload)
+            if title == "Laravel Verify":
+                answer["judgment"].update(location_ok=False)
+            return answer
+
+        stages = CompanyStages(
+            judge=screen,
+            verify=verify,
+            same_company=lambda payload: {"cost_usd": 0.0, "answers": []},
+        )
+        payload = _payload(agency_mode="skip", posted_within_days=14)
+        funnel = run_companies(db, user.id, profile.id, payload, stages, TODAY).funnel
+        assert funnel.left_out == {"abroad": 1, "old": 1}
+        assert (funnel.scanned, funnel.queued, funnel.failed, funnel.judged) == (11, 9, 1, 8)
+        # Turned down by the second look counts as verify, whatever its reason.
+        assert funnel.turned_down == {
+            "place": 1,
+            "stack": 1,
+            "level": 1,
+            "work": 1,
+            "verify": 1,
+            "unverified": 1,
+            "agency": 1,
+        }
+        assert (funnel.kept, funnel.unread) == (1, 0)
+        _adds_up(funnel)
+
+        # The next run remembers the verdicts, and judges only what has none.
+        again = run_companies(db, user.id, profile.id, payload, stages, TODAY).funnel
+        assert again.remembered.get("judged", 0) >= 5
+        _adds_up(again)
+
+
+def test_a_run_counts_what_it_left_unread(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        for index in range(6):
+            _job(db, user, profile, f"co{index}", f"Laravel Engineer {index}")
+        db.commit()
+        limits = {**_payload()["limits"], "max_pages": 2}
+        result = run_companies(db, user.id, profile.id, _payload(limits=limits), _stages(), TODAY)
+        assert (result.stop_code, result.funnel.judged, result.funnel.unread) == ("max_pages", 2, 4)
+        _adds_up(result.funnel)
+
+        def down(payload):
+            raise TailorUnavailable("The judge is down.")
+
+        result = run_companies(db, user.id, profile.id, _payload(), _stages(down), TODAY)
+        # Three failures in a row stop the run, with one of the four left.
+        assert (result.stop_code, result.funnel.failed, result.funnel.unread) == (
+            "model_error",
+            3,
+            1,
+        )
+        _adds_up(result.funnel)
+
+
+def test_an_empty_run_still_has_counts(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        db.commit()
+        funnel = run_companies(db, user.id, profile.id, _payload(), _stages(), TODAY).funnel
+        assert (funnel.scanned, funnel.queued, funnel.kept) == (0, 0, 0)

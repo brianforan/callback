@@ -60,7 +60,7 @@ from app.models import (
     utcnow,
 )
 from app.postings.parser import company_key
-from app.schemas import ScoutServiceResult
+from app.schemas import ScoutFunnel, ScoutServiceResult
 from app.scout.filters import (
     _abroad,
     _known,
@@ -319,20 +319,23 @@ def _lead(page: dict[str, Any], job: CatalogJob, judgment: dict[str, Any]) -> di
 
 def decide(
     spec: MatchSpec, judgment: dict[str, Any], learned_levels: frozenset[PostingLevel]
-) -> tuple[bool, str]:
+) -> tuple[str | None, str]:
     """The final call on a judgment, with code holding the stack and level rules. The judge
-    reads the posting; code, not the judge, decides whether its level is wanted."""
+    reads the posting; code, not the judge, decides whether its level is wanted.
+
+    Returns what turned it down (place, stack, level or work), or None to keep it, and the
+    reason in words."""
     reason = str(judgment.get("reason") or "")
     if not judgment.get("location_ok"):
-        return False, reason or "Not open to where you are."
+        return "place", reason or "Not open to where you are."
     if spec.strict and judgment.get("stack_ok") is False:
-        return False, f"Its own work doesn't use {', '.join(spec.must_have)}. {reason}".strip()
+        return "stack", f"Its own work doesn't use {', '.join(spec.must_have)}. {reason}".strip()
     level = level_from_value(judgment.get("posting_level"))
     if level_fit(spec, level, learned_levels) is LevelFit.OUT:
-        return False, f"A {level.value if level else 'different'}-level role. {reason}".strip()
+        return "level", f"A {level.value if level else 'different'}-level role. {reason}".strip()
     if not judgment.get("keep") or judgment.get("fit") == "none":
-        return False, reason
-    return True, reason
+        return "work", reason
+    return None, reason
 
 
 def run_companies(
@@ -434,6 +437,8 @@ class _Run:
         self.web_searches = 0
         self.memory: Memory | None = None
         self.counts: Counter[str] = Counter()
+        self.funnel = ScoutFunnel()
+        self.turned_down: Counter[str] = Counter()
 
     # Steps
 
@@ -479,6 +484,8 @@ class _Run:
                 "the job boards and from companies found on the web.",
             )
         candidates = self._refresh(candidates)
+        self.funnel.closed = self.funnel.queued - len(candidates)
+        self.funnel.unread = len(candidates)
         stopped = self._judge_all(candidates, key)
         self._memory_notes()
         self._settle_pairs(set(companies) | {item.company.id for item in candidates})
@@ -682,6 +689,7 @@ class _Run:
         self.counts["scanned"] = len(jobs)
         for job, company in jobs:
             if not job.sources:
+                self.counts["unlinked"] += 1
                 continue
             reason = self._left_out(
                 job, company, left_out, learned, relocation, wanted_modes, skip_agencies
@@ -694,6 +702,12 @@ class _Run:
                 continue
             listed = companies.get(company.id)
             candidates.append(self._candidate(job, company, listed[1] if listed else None))
+        self.funnel.scanned = self.counts["scanned"]
+        self.funnel.left_out = {
+            rule: count for rule, count in self.counts.items() if rule != "scanned"
+        }
+        self.funnel.remembered = dict(self.memory.counts) if self.memory is not None else {}
+        self.funnel.queued = len(candidates)
         return _spread(candidates)
 
     def _left_out(
@@ -896,15 +910,18 @@ class _Run:
                 return ("time_limit", f"Reached the {minutes}-minute time limit.")
             if self.tally.spent + self._next_cost() > self.budget:
                 return ("budget", f"Reached this run's spending ceiling (${self.budget:.2f}).")
+            self.funnel.unread = len(candidates) - index - 1
             twin = (candidate.job.company_id, candidate.job.title_key)
             if self.memory is not None and twin in self.memory.twin_rejections:
                 # The same job, posted elsewhere, was turned down earlier in this run.
                 self.memory.counts["twin"] += 1
+                self.funnel.repeats += 1
                 continue
             name = f"{candidate.company.name}, {candidate.job.title}"
             page = _page(candidate.job, candidate.company)
             judgment = self._ask("judge", self.stages.judge, page, name)
             if judgment is None:
+                self.funnel.failed += 1
                 failures += 1
                 if failures >= _MAX_FAILURES_IN_A_ROW:
                     return ("model_error", "The judge failed several times in a row.")
@@ -912,16 +929,20 @@ class _Run:
             failures = 0
             self.checked += 1
             store_facts(candidate.job, judgment)
-            keep, reason = decide(self.spec, judgment, learned)
-            if keep and self.stages.verify is not None:
+            against, reason = decide(self.spec, judgment, learned)
+            if against is None and self.stages.verify is not None:
                 verified = self._ask("verify", self.stages.verify, page, name)
                 if verified is None:
                     # Unverified, so not kept; the screen's verdict isn't remembered either.
+                    self.turned_down["unverified"] += 1
                     self.tally.step("skipped", f"{name}: couldn't get a second look this time.")
                     continue
                 judgment = {**verified, "verified": True}
                 store_facts(candidate.job, judgment)
-                keep, reason = decide(self.spec, judgment, learned)
+                against, reason = decide(self.spec, judgment, learned)
+                if against is not None:
+                    against = "verify"
+            keep = against is None
             judgment = {**judgment, "keep": keep}
             if self.memory is not None and self.profile_id is not None:
                 remember(
@@ -933,12 +954,14 @@ class _Run:
                     key,
                     judgment,
                 )
-            if not keep:
+            if against is not None:
+                self.turned_down[against] += 1
                 self.tally.step("skipped", f"{name}: {reason}")
                 if self.memory is not None:
                     self.memory.note_rejection(candidate.job, bool(judgment.get("location_ok")))
                 continue
             if judgment.get("agency") and self.payload.get("agency_mode") == "skip":
+                self.turned_down["agency"] += 1
                 self.tally.step("skipped", f"{name}: posted by an agency, {judgment['agency']}")
                 continue
             self.leads.append(_lead(page, candidate.job, judgment))
@@ -986,6 +1009,9 @@ class _Run:
 
     def _finish(self, code: str, message: str) -> ScoutServiceResult:
         self.tally.step("stop", message)
+        self.funnel.judged = self.checked
+        self.funnel.turned_down = dict(self.turned_down)
+        self.funnel.kept = len(self.leads)
         logger.info(
             "Scout run stopped (%s): %d leads, %d postings checked, $%.3f",
             code,
@@ -1006,6 +1032,7 @@ class _Run:
             steps=self.tally.steps,
             cost_breakdown={part: round(value, 4) for part, value in self.tally.costs.items()},
             request_costs=self.tally.request_costs,
+            funnel=self.funnel,
         )
 
 

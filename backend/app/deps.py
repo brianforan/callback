@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import get_db
-from app.models import ApiToken, Profile, User, utcnow
+from app.models import ApiToken, Profile, TokenScope, User, utcnow
 from app.profiles import PROFILE_COOKIE, default_profile, owned_profile, read_profile_id
 from app.roles import is_admin
 from app.security import SESSION_COOKIE, hash_api_token, read_session_token
@@ -17,10 +17,12 @@ logger = logging.getLogger(__name__)
 Db = Annotated[Session, Depends(get_db)]
 
 
-def _user_from_api_token(db: Session, token: str) -> User | None:
+def _user_from_api_token(db: Session, token: str, scopes: tuple[TokenScope, ...]) -> User | None:
     api_token = db.scalar(select(ApiToken).where(ApiToken.token_hash == hash_api_token(token)))
     if api_token is None:
         return None
+    if api_token.scope not in scopes:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "This token can't be used for that")
     api_token.last_used_at = utcnow()
     db.commit()
     return api_token.user
@@ -31,17 +33,27 @@ def _user_from_session(db: Session, token: str) -> User | None:
     return db.get(User, user_id) if user_id else None
 
 
-def get_current_user(request: Request, db: Db) -> User:
+def _signed_in_user(request: Request, db: Session, scopes: tuple[TokenScope, ...]) -> User:
+    """The user of the request's API token, when it has one of these scopes, or of its session."""
     authorization = request.headers.get("authorization", "")
     scheme, _, credentials = authorization.partition(" ")
     user = None
     if scheme.lower() == "bearer" and credentials:
-        user = _user_from_api_token(db, credentials.strip())
+        user = _user_from_api_token(db, credentials.strip(), scopes)
     elif session := request.cookies.get(SESSION_COOKIE):
         user = _user_from_session(db, session)
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
     return user
+
+
+def get_current_user(request: Request, db: Db) -> User:
+    return _signed_in_user(request, db, (TokenScope.FULL,))
+
+
+def get_scout_reader(request: Request, db: Db) -> User:
+    """For the Scout export alone, which a token made only for reading it may use too."""
+    return _signed_in_user(request, db, (TokenScope.FULL, TokenScope.SCOUT_READ))
 
 
 def get_intake_user(request: Request, db: Db) -> User:
@@ -61,6 +73,7 @@ def get_intake_user(request: Request, db: Db) -> User:
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+ScoutReader = Annotated[User, Depends(get_scout_reader)]
 IntakeUser = Annotated[User, Depends(get_intake_user)]
 
 

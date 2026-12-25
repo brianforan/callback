@@ -207,6 +207,7 @@ def save_result(db: Session, run: ScoutRun, result: ScoutServiceResult, today: d
     run.steps = [step.model_dump() for step in result.steps]
     run.cost_breakdown = dict(result.cost_breakdown)
     run.request_costs = list(result.request_costs)
+    run.funnel = result.funnel.model_dump() if result.funnel is not None else None
     run.searches = result.searches
     run.pages = result.pages
     run.usage = result.usage.model_dump()

@@ -2,7 +2,7 @@
 
 Status: spec, built 2026-11-06 in one pass (chunks 1 to 4). Chunk 5 is not built. Credits
 replaced by a daily run cap, and settings moved to `app_config`, 2026-11-09 (built). Breadth and
-daily picks (chunks 6 to 10) specified 2026-12-25, not built: where that section differs from the
+daily picks (chunks 6 to 10) specified 2026-12-25, only chunk 6 built: where that section differs from the
 rest of this file, it describes what replaces it.
 
 Called SmartSearch until 2026-11-09, when it was renamed Scout everywhere but the database: the
@@ -307,7 +307,7 @@ limit" instead of a count for them.
 
 ## Breadth and daily picks
 
-Specified 2026-12-25. Not built.
+Specified 2026-12-25. Only "What a run records" is built.
 
 ### Why
 
@@ -385,12 +385,14 @@ judge.
 ### What a run records
 
 - `smartsearch_runs.funnel` (JSON, nullable): jobs scanned, left out by each gate rule, remembered
-  by each kind of memory, queued, judged, turned down by reason (place, stack, level, work,
-  verify), kept, and left unread.
+  by each kind of memory, and queued; then, of the queued, closed, repeats of a job turned down
+  earlier in the run, failed, judged and unread; then, of the judged, turned down by reason (place,
+  stack, level, work, verify, unverified, agency) and kept. Each stage adds up to the one before
+  it. Null for a failed run and for runs from before it.
 - `ScoutRunOut` returns `funnel` and the run's saved `settings`.
 - A step's detail holds 1,000 characters (was 300, which cut off the gate's reasons).
-- `GET /api/scout/runs/export` returns the last 50 runs of every profile the user owns, each with
-  its profile's id.
+- `GET /api/scout/runs/export` returns the user's last 50 runs across all their profiles, each
+  with its profile's id.
 - `api_tokens.scope`: `full` (the default, and every token today) or `scout_read`, which is
   accepted by the export route alone. `create-token --scope scout_read` makes one, and
   `make scout-runs` saves the export to `inbox/scout-runs.json`, reading the address and token
@@ -463,7 +465,7 @@ queued per day.
 5. Not built: Workable, Recruitee and SmartRecruiters readers (smaller PHP shops often hire on
    these), and probing every catalog company's name for a board in the background rather than
    only the ones a run matches.
-6. Not built: what a run records. `funnel`, saved settings on the run, longer steps, the export
+6. Built 2026-12-25: what a run records. `funnel`, saved settings on the run, longer steps, the export
    route, scoped tokens and `make scout-runs`. Migration 0047.
 7. Not built: breadth, the title rule and place settled by code, with the form's labels and the
    text of Copy format.

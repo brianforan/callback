@@ -21,6 +21,8 @@ _WORK_MODES = {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite", "on-s
 # Job board searches made from the run's settings: its Must use technologies, or a phrase for
 # each title family picked when it has none, up to a few searches.
 _MAX_BOARD_QUERIES = 3
+# Characters kept of a run's step: enough for a note naming every rule of the code gate.
+MAX_STEP_DETAIL = 1_000
 # A Location that names the US, a state or a US time zone narrows job board results to jobs open
 # to someone in the US, which is the one place Job listings can check. Anything else sends none.
 _US_STATES = (
@@ -115,7 +117,11 @@ class _Tally:
 
     def step(self, kind: str, detail: str) -> None:
         self.steps.append(
-            {"kind": kind, "detail": detail[:300], "request": len(self.request_costs)}
+            {
+                "kind": kind,
+                "detail": detail[:MAX_STEP_DETAIL],
+                "request": len(self.request_costs),
+            }
         )
 
     def add_failed(self, stage: str, error: TailorUnavailable) -> None:

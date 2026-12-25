@@ -9,7 +9,7 @@ CALLBACK_API_URL ?= http://localhost:$(lastword $(subst :, ,$(HTTP_BIND)))
 # command there, make up included, uses the production files.
 ON_PROD_HOST := $(findstring docker-compose.prod.yml,$(COMPOSE_FILE))
 
-.PHONY: help init up dev web down logs user test token postings resumes prod-up
+.PHONY: help init up dev web down logs user test token scout-runs postings resumes prod-up
 
 help: ## Show available commands
 	@grep -hE '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -68,6 +68,17 @@ token: ## Save a new API token for logging applications over HTTP: make token EM
 	@umask 077; token=$$(docker compose exec -T api python -m app.cli create-token --email "$(EMAIL)" --name intake) \
 		&& printf 'CALLBACK_API_URL=%s\nCALLBACK_API_TOKEN=%s\n' "$(CALLBACK_API_URL)" "$$token" > "$(HOME)/.config/callback/env" \
 		&& echo "Token saved to ~/.config/callback/env"
+
+# Downloads to a part file first, so a failed download leaves the last export as it was.
+scout-runs: ## Save your last 50 Scout runs to inbox/scout-runs.json (setup is in the README)
+	@config="$(HOME)/.config/callback/scout-read.env"; \
+	test -f "$$config" || { echo "Missing $$config. The README's Export Scout runs section says how to make it." >&2; exit 1; }; \
+	. "$$config"; \
+	mkdir -p inbox; umask 077; \
+	printf 'Authorization: Bearer %s\n' "$$CALLBACK_API_TOKEN" \
+		| curl --fail --silent --show-error --max-time 60 -H @- -o inbox/scout-runs.part "$${CALLBACK_API_URL%/}/api/scout/runs/export" \
+		&& mv inbox/scout-runs.part inbox/scout-runs.json \
+		&& echo "Saved inbox/scout-runs.json"
 
 postings: ## Create missing postings from applications and re-parse all: make postings EMAIL=you@example.com
 	@test -n "$(EMAIL)" || { echo "Usage: make postings EMAIL=you@example.com"; exit 1; }

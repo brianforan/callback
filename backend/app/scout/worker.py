@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from datetime import date, datetime, timedelta
+from datetime import date
 from typing import Any
 
 import httpx
@@ -60,7 +60,7 @@ from app.scout.briefs import (
 )
 from app.scout.engine import CompanyStages, run_companies
 from app.scout.leads import declined_jobs, passed_pages, track_lead
-from app.scout.limits import ENGINE, LIMITS_BY_KEY
+from app.scout.limits import ENGINE
 from app.scout.match import clean_levels
 from app.scout.work import MAX_BASELINE_TEXT, scout_baselines
 from app.workers import TailorUnavailable, claim_oldest, poll_forever, post_json, run_safely
@@ -75,8 +75,6 @@ _MAX_KNOWN = 300
 _MAX_HIDDEN = 300
 _MAX_DECLINED = 50
 _MAX_PASSED = 200
-# Extra minutes a running run gets beyond its time limit before it counts as abandoned.
-_STALE_MARGIN = timedelta(minutes=10)
 # Seconds one model call or job board search may take before it counts as failed.
 STAGE_TIMEOUT_SECONDS = 300
 # Seconds a run waits for the job boards' listings to be recorded in the catalog.
@@ -85,11 +83,6 @@ RECORD_WAIT_SECONDS = 120.0
 # page a few seconds apart. A board still searching after this is named as unavailable, and its
 # listings reach the catalog for the next run.
 BOARD_DEADLINE_SECONDS = 180.0
-
-
-def default_minutes() -> int:
-    """A run's time limit when its settings don't say: the longest allowed."""
-    return LIMITS_BY_KEY["max_minutes"].maximum
 
 
 _NOT_COUNTED = "It doesn't count against today's runs."
@@ -107,23 +100,18 @@ def _fail(run: ScoutRun, message: str) -> None:
     run.finished_at = utcnow()
 
 
-def fail_stale(db: Session, now: datetime) -> int:
-    """Fail runs left running by a worker that stopped, so they don't count against the day."""
+def fail_interrupted(db: Session) -> int:
+    """Fail runs a stopped worker left running, so they don't count against the day. Called
+    between runs: there is one Scout worker and it does one run at a time, so a run still marked
+    running then has nobody working on it."""
     running = db.scalars(
         select(ScoutRun).where(ScoutRun.status == TailorStatus.RUNNING.value)
     ).all()
-    failed = 0
     for run in running:
-        minutes = (run.settings or {}).get("limits", {}).get("max_minutes", default_minutes())
-        started = run.started_at
-        if started is not None and started.tzinfo is None:
-            started = started.replace(tzinfo=now.tzinfo)
-        if started is not None and started < now - timedelta(minutes=minutes) - _STALE_MARGIN:
-            logger.warning("Scout run %s was abandoned while running", run.id)
-            _fail(run, f"The run stopped before it finished. {_NOT_COUNTED}")
-            failed += 1
+        logger.warning("Scout run %s was abandoned while running", run.id)
+        _fail(run, f"The run stopped before it finished. {_NOT_COUNTED}")
     db.commit()
-    return failed
+    return len(running)
 
 
 def _run_profile(db: Session, run: ScoutRun) -> uuid.UUID | None:
@@ -452,7 +440,7 @@ def main() -> None:
 
         def step() -> bool:
             with SessionLocal() as db:
-                fail_stale(db, utcnow())
+                fail_interrupted(db)
                 fail_stale_briefs(db, utcnow())
                 # Briefs take seconds and runs take minutes, so a brief never waits for a run.
                 claimed = claim_next_brief(db)

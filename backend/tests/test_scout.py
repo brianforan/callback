@@ -23,7 +23,7 @@ from app.scout.limits import (
     lead_posting_text,
     limit_errors,
 )
-from app.scout.worker import build_payload, claim_next, fail_stale, run_one
+from app.scout.worker import build_payload, claim_next, fail_interrupted, run_one
 from app.tailoring.worker import TailorUnavailable
 
 
@@ -378,15 +378,16 @@ def test_leads_track_themselves_ready_to_apply(client, other_client, session_fac
     assert [p["company"] for p in client.get("/api/postings").json()] == ["Acme"]
 
 
-def test_stale_run_fails_and_doesnt_count(client, session_factory):
+def test_a_run_left_running_by_a_stopped_worker_fails_at_once(client, session_factory):
     _save_settings(client, session_factory)
     client.post("/api/scout/runs")
     with session_factory() as db:
-        run = claim_next(db)
-        run.started_at = datetime(2026, 1, 1, tzinfo=UTC)
-        db.commit()
-        assert fail_stale(db, datetime(2026, 1, 1, 1, tzinfo=UTC)) == 1
-    assert client.get("/api/scout/runs").json()[0]["status"] == "failed"
+        claim_next(db)
+        assert fail_interrupted(db) == 1
+        assert fail_interrupted(db) == 0
+    run = client.get("/api/scout/runs").json()[0]
+    assert run["status"] == "failed"
+    assert "doesn't count" in run["stop_message"]
 
 
 def test_report_endpoint_is_owner_only(client, other_client, session_factory):
@@ -705,14 +706,6 @@ def test_an_outage_mid_run_records_the_cost_but_doesnt_count(client, session_fac
         assert run.cost_usd == pytest.approx(0.03)
         assert run.usage == {"output_tokens": 300}
         assert len(run.request_costs) == 1
-
-
-def test_stale_runs_get_the_longest_time_limit_when_theirs_isnt_known():
-    from app.scout.limits import LIMITS
-    from app.scout.worker import default_minutes
-
-    longest = next(spec.maximum for spec in LIMITS if spec.key == "max_minutes")
-    assert default_minutes() == longest
 
 
 def test_the_run_report_doesn_t_quote_a_search_price():

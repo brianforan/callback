@@ -26,7 +26,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -122,6 +122,8 @@ SHORT_FACTOR = 3
 REFRESH_JOBS = 120
 REFRESH_COMPANIES = 40
 _READS_AT_ONCE = 8
+# Catalog jobs the scan holds in memory at a time.
+_SCAN_BATCH = 500
 # Postings judged at once. Each is one model call at a time.
 JUDGED_AT_ONCE = 6
 _READ_ERRORS = (FeedGone, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError)
@@ -697,9 +699,10 @@ class _Run:
                 )
         return companies, left_out
 
-    def _open_jobs(self, listed: set[uuid.UUID]) -> list[tuple[CatalogJob, Company]]:
+    def _open_jobs(self, listed: set[uuid.UUID]) -> Iterator[tuple[CatalogJob, Company]]:
         """Fresh, open catalog jobs that could match, from the whole catalog. SQL only narrows
-        by words; the code gate decides."""
+        by words; the code gate decides. They come in batches, since Wide net can match tens of
+        thousands of postings, too much text to hold at once."""
         fresh_after = utcnow() - timedelta(days=FRESH_DAYS)
         if self.spec.strict:
             words = self.spec.stack_terms
@@ -738,8 +741,9 @@ class _Run:
                 matches,
             )
             .options(selectinload(CatalogJob.sources))
-        ).all()
-        return [(job, company) for job, company in rows]
+            .execution_options(yield_per=_SCAN_BATCH)
+        )
+        yield from rows
 
     def _scan(
         self,
@@ -755,9 +759,8 @@ class _Run:
         wanted_modes = self.payload.get("work_modes") or []
         skip_agencies = self.payload.get("agency_mode") == "skip"
         candidates: list[_Candidate] = []
-        jobs = self._open_jobs(set(companies))
-        self.counts["scanned"] = len(jobs)
-        for job, company in jobs:
+        for job, company in self._open_jobs(set(companies)):
+            self.counts["scanned"] += 1
             if not job.sources:
                 self.counts["unlinked"] += 1
                 continue

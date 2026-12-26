@@ -206,6 +206,7 @@ What code learns, by counting, with no model call:
   posting instead of asking.
 - From verdicts (unchanged): a job judged before for the same brief isn't judged again; places
   always turned down; title words always passed on; twins of a rejection.
+- A job kept by a run that then failed never became a lead, so it's judged again.
 - From the user's "Wrong level" choices: a level turned down that way twice, never kept, is
   left out for that profile.
 - `brief_key` now covers `must_have`, `rule_out` and `levels`, so changing them starts fresh

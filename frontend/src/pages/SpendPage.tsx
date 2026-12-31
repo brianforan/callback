@@ -33,11 +33,12 @@ import type { Spend, SpendJob, SpendTokens } from '../lib/types';
 const JOB_KINDS: Record<SpendJob['kind'], string> = {
   scout: 'Scout',
   tailoring: 'Tailoring',
+  resume_edit: 'Resume edit',
   rejection_analysis: 'Rejection report',
   company_research: 'Company research',
 };
 
-/** Rejection reports and company research are measured but not matched to the bill. */
+/** Resume edits, rejection reports and company research are measured but not matched to the bill. */
 function billable(job: SpendJob): boolean {
   return job.kind === 'scout' || job.kind === 'tailoring';
 }
@@ -303,6 +304,7 @@ function Users({ spend }: { spend: Spend }) {
               <Table.Th ta="right">Runs</Table.Th>
               <Table.Th ta="right">Leads</Table.Th>
               <Table.Th ta="right">Tailorings</Table.Th>
+              <Table.Th ta="right">Edits</Table.Th>
               <Table.Th ta="right">Reports</Table.Th>
               <Table.Th ta="right">Research</Table.Th>
               <Table.Th ta="right">Typical run</Table.Th>
@@ -317,6 +319,7 @@ function Users({ spend }: { spend: Spend }) {
                 <Table.Td ta="right">{user.runs}</Table.Td>
                 <Table.Td ta="right">{user.leads}</Table.Td>
                 <Table.Td ta="right">{user.tailorings}</Table.Td>
+                <Table.Td ta="right">{user.resume_edits}</Table.Td>
                 <Table.Td ta="right">{user.analyses}</Table.Td>
                 <Table.Td ta="right">{user.research}</Table.Td>
                 <Table.Td ta="right">{usd(user.median_run_usd)}</Table.Td>
@@ -375,7 +378,7 @@ function JobDetail({ job }: { job: SpendJob }) {
               }`
             : billable(job)
               ? 'Not checked against Anthropic yet. It is about ten minutes after a job ends.'
-              : "Measured by Callback; rejection reports and company research aren't matched to Anthropic's report."}
+              : "Measured by Callback; resume edits, rejection reports and company research aren't matched to Anthropic's report."}
         </Text>
       </Stack>
       {job.requests.length > 0 && (

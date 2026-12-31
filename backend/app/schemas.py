@@ -1090,6 +1090,86 @@ class TailorServiceResult(BaseModel):
     cost_usd: float = Field(default=0.0, ge=0)
 
 
+# --- Editing baselines on request -------------------------------------------------------------
+
+
+class TextEdit(BaseModel):
+    """One replacement from the model. old must appear exactly once in the resume."""
+
+    old: str
+    new: str
+
+
+class EditedResume(BaseModel):
+    id: str
+    edits: list[TextEdit]
+    changelog: list[str] = Field(default_factory=list)
+
+
+class ResumeEditServiceResult(BaseModel):
+    """What the tailor service returns for one attempt at a request."""
+
+    resumes: list[EditedResume]
+    note: str = ""
+    model: str = ""
+    usage: TailorUsage = Field(default_factory=TailorUsage)
+    cost_usd: float = Field(default=0.0, ge=0)
+
+
+class TextChange(BaseModel):
+    """Lines that differ. An empty before is an addition, an empty after a removal."""
+
+    before: str
+    after: str
+
+
+class ResumeEditItemOut(BaseModel):
+    """What a request came to for one baseline. No changes and no reasons means it needed none."""
+
+    resume_id: uuid.UUID
+    label: str
+    changes: list[TextChange] = Field(default_factory=list)
+    changelog: list[str] = Field(default_factory=list)
+    pages: int | None = None
+    previous_pages: int | None = None
+    reasons: list[str] = Field(default_factory=list)
+
+
+class ResumeEditItem(ResumeEditItemOut):
+    """The same as resume_edits.items stores it, with the source to save."""
+
+    # The content the edits were made to, so a baseline changed since isn't overwritten.
+    base_sha256: str = ""
+    source_tex: str | None = None
+
+
+class ResumeEditCreate(BaseModel):
+    instruction: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4_000)
+    ]
+    resume_ids: list[uuid.UUID] = Field(min_length=1, max_length=3)
+
+
+class ResumeEditOut(BaseModel):
+    id: uuid.UUID
+    instruction: str
+    status: Literal["queued", "running", "done", "failed"]
+    note: str
+    items: list[ResumeEditItemOut]
+    created_at: datetime
+    finished_at: datetime | None
+    applied_at: datetime | None
+
+
+class ResumeEditStatusOut(BaseModel):
+    """The profile's latest request, and how many of today's the user has left."""
+
+    edit: ResumeEditOut | None
+    used_today: int
+    # None when the admin lifted this user's daily caps (users.override_limits).
+    daily_limit: int | None
+
+
 # --- Rejection analysis ---------------------------------------------------------------------
 
 # What to do about a named requirement the resume sent didn't fully meet. add_to_resume: the
@@ -1960,6 +2040,7 @@ class SpendUser(BaseModel):
     # Rejection reports and company research snapshots each person's rejections started.
     analyses: int = 0
     research: int = 0
+    resume_edits: int = 0
     leads: int
     measured_usd: float
     median_run_usd: float | None
@@ -2015,11 +2096,11 @@ class SpendRequest(BaseModel):
 
 
 class SpendJob(BaseModel):
-    """One model call Callback measured: a Scout run, tailoring, rejection report or company
-    research. Only runs and tailorings are matched to what was billed."""
+    """One model call Callback measured: a Scout run, tailoring, resume edit, rejection
+    report or company research. Only runs and tailorings are matched to what was billed."""
 
     id: uuid.UUID
-    kind: Literal["scout", "tailoring", "rejection_analysis", "company_research"]
+    kind: Literal["scout", "tailoring", "resume_edit", "rejection_analysis", "company_research"]
     email: str
     created_at: datetime
     status: str

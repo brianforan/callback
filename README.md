@@ -62,6 +62,8 @@ The full design is in [docs/scout_spec.md](docs/scout_spec.md).
 
 **Tailor**, in a job's drawer, rewrites the best baseline for that job using only what your fact sheet allows. It usually takes a minute or two. Before a result is kept, code checks that every job title, company and date matches the baseline, that every technology it names is backed by the baseline, your fact sheet or another baseline, and that it scores no lower than the baseline. A result that fails is retried once, then shown with its reasons and not saved.
 
+**Edit with Claude** (premium), on the Baselines tab, makes a change you describe, such as a new email address, in up to three `.tex` baselines at once. Claude answers with exact text replacements, code applies and compiles them, and you see the lines that differ before anything is replaced. Each baseline keeps its name and rules, and the version it had moves to All versions with the applications it was sent to.
+
 The fact sheet's skills come from a table under a `## Skills status` heading:
 
 | Skill | Status |
@@ -87,7 +89,7 @@ Company research is one Claude Haiku call with web search. Code checks every fac
 - **Users:** every user's role (`member` or `admin`) and plan (`free` or `premium`), and a **No daily limits** switch per user.
 - **Spend:** what model calls cost, per run, lead, tailoring, user and day, compared with what Anthropic actually billed. Anthropic's usage and cost reports need an Admin API key in `ANTHROPIC_ADMIN_API_KEY`.
 - **Boards:** where the shared catalog's listings came from.
-- **Settings:** daily limits on Scout runs and briefs, tailorings, rejection reports and company research, and the most one Scout run may spend. Changes take effect at once.
+- **Settings:** daily limits on Scout runs and briefs, tailorings, resume edits, rejection reports and company research, and the most one Scout run may spend. Changes take effect at once.
 
 ### Profiles
 

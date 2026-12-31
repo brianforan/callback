@@ -66,6 +66,43 @@ class TailorResponse(BaseModel):
     cost_usd: float = 0.0
 
 
+class ResumeToEdit(BaseModel):
+    # The worker's own name for it in this request, such as "1".
+    id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9-]+$")
+    tex: str = Field(min_length=1, max_length=200_000)
+
+
+class ResumeEditRequest(BaseModel):
+    """A change a person asked for, in their words, and the resumes to make it in."""
+
+    instruction: str = Field(min_length=1, max_length=4_000)
+    resumes: list[ResumeToEdit] = Field(min_length=1, max_length=3)
+    # Why the previous attempt was turned down, when this is a retry.
+    feedback: list[Line] = Field(default_factory=list, max_length=20)
+
+
+class TextEdit(BaseModel):
+    """old must appear exactly once in the resume. The worker checks that when it applies it."""
+
+    old: str
+    new: str
+
+
+class EditedResume(BaseModel):
+    id: str
+    edits: list[TextEdit]
+    changelog: list[str] = Field(default_factory=list)
+
+
+class ResumeEditResponse(BaseModel):
+    resumes: list[EditedResume]
+    # What the model couldn't do, or needs to know. Empty when there's nothing to say.
+    note: str = ""
+    model: str
+    usage: Usage
+    cost_usd: float = 0.0
+
+
 class CompileResponse(BaseModel):
     """The compiler service's answer: the PDF, or why there isn't one."""
 

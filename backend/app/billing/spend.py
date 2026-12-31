@@ -18,6 +18,7 @@ from app.models import (
     CompanyResearch,
     CreditTopUp,
     RejectAnalysis,
+    ResumeEdit,
     ScoutBrief,
     ScoutRun,
     TailorJob,
@@ -77,10 +78,10 @@ def daily(
     today: date,
     days: int,
     briefs: Sequence[ScoutBrief] = (),
-    others: Sequence[RejectAnalysis | CompanyResearch] = (),
+    others: Sequence[RejectAnalysis | CompanyResearch | ResumeEdit] = (),
 ) -> list[dict[str, Any]]:
     """Each day: what Callback measured, and what Anthropic billed for its workspace. others are
-    rejection reports and company research, which count by the day they finished."""
+    rejection reports, company research and resume edits, which count by the day they finished."""
     measured: dict[date, float] = defaultdict(float)
     for item in others:
         if (day := _day(item.finished_at)) is not None:
@@ -128,6 +129,7 @@ def per_user(
     tailorings: Sequence[TailorJob],
     analyses: Sequence[RejectAnalysis] = (),
     research: Sequence[CompanyResearch] = (),
+    edits: Sequence[ResumeEdit] = (),
 ) -> list[dict[str, Any]]:
     by_user: dict[Any, dict[str, Any]] = defaultdict(
         lambda: {
@@ -137,6 +139,7 @@ def per_user(
             "leads": set(),
             "analyses": 0,
             "research": 0,
+            "resume_edits": 0,
             "other_usd": 0.0,
         }
     )
@@ -149,6 +152,10 @@ def per_user(
         entry = by_user[snapshot.requested_by]
         entry["research"] += 1
         entry["other_usd"] += snapshot.cost_usd or 0.0
+    for edit in edits:
+        entry = by_user[edit.user_id]
+        entry["resume_edits"] += 1
+        entry["other_usd"] += edit.cost_usd or 0.0
     for run in runs:
         entry = by_user[run.user_id]
         entry["runs"].append(run.cost_usd or 0.0)
@@ -170,6 +177,7 @@ def per_user(
                 "tailorings": entry["tailorings"],
                 "analyses": entry["analyses"],
                 "research": entry["research"],
+                "resume_edits": entry["resume_edits"],
                 "leads": leads,
                 "measured_usd": round(total, 4),
                 "median_run_usd": _round(median(entry["runs"])) if entry["runs"] else None,
@@ -214,9 +222,10 @@ def jobs(
     tailorings: Sequence[TailorJob],
     analyses: Sequence[RejectAnalysis] = (),
     research: Sequence[CompanyResearch] = (),
+    edits: Sequence[ResumeEdit] = (),
 ) -> list[dict[str, Any]]:
     """The latest model calls, each with its measured usage, newest first. Runs and tailorings
-    also carry what was billed; rejection reports and research aren't matched to the bill."""
+    also carry what was billed; the others aren't matched to the bill."""
 
     def email(user_id: Any) -> str:
         return users[user_id].email if user_id in users else "Deleted user"
@@ -228,16 +237,20 @@ def jobs(
             "email": email(user_id),
             "created_at": item.created_at,
             "status": item.status,
-            "stop": item.note,
+            "stop": item.note or None,
             "leads": 0,
             "measured_usd": round(item.cost_usd or 0.0, 4),
             "measured": _tokens(item.usage),
             "billed": None,
             "requests": [],
         }
-        for kind, items in (("rejection_analysis", analyses), ("company_research", research))
+        for kind, items in (
+            ("rejection_analysis", analyses),
+            ("company_research", research),
+            ("resume_edit", edits),
+        )
         for item in items
-        for user_id in [item.user_id if kind == "rejection_analysis" else item.requested_by]
+        for user_id in [item.requested_by if kind == "company_research" else item.user_id]
     ]
     for run in runs:
         rows.append(

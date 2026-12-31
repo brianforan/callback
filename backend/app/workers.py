@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.models import CompanyResearch, ScoutRun, TailorJob, TailorStatus, utcnow
+from app.models import CompanyResearch, ResumeEdit, ScoutRun, TailorJob, TailorStatus, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ def post_json[T: BaseModel](
         raise TailorUnavailable(f"The {service}'s answer couldn't be read.") from exc
 
 
-def claim_oldest[R: (TailorJob, ScoutRun, CompanyResearch)](
+def claim_oldest[R: (TailorJob, ScoutRun, CompanyResearch, ResumeEdit)](
     db: Session, model: type[R]
 ) -> R | None:
     """Take the oldest queued row and mark it running. Skip-locked, so two workers would never

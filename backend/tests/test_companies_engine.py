@@ -8,6 +8,7 @@ import importlib.util
 import json
 import threading
 import time
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -1671,6 +1672,28 @@ def test_a_job_judged_for_a_brief_isnt_judged_again(client, session_factory):
         assert len(edited.calls) == 1
 
 
+def test_a_job_kept_by_a_run_that_failed_is_judged_again(client, session_factory):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _job(db, user, profile, "acme", "Laravel Engineer")
+        _job(db, user, profile, "globex", "Laravel Developer", text=OTHER)
+        run = ScoutRun(user_id=user.id, profile_id=profile.id, status="done")
+        db.add(run)
+        db.commit()
+
+        def judged():
+            judge = Judge()
+            run_companies(db, user.id, profile.id, _payload(), _stages(judge), TODAY, run_id=run.id)
+            return [posting["company"] for posting in judge.calls]
+
+        assert sorted(judged()) == ["Acme", "Globex"]
+        assert judged() == []
+        # Its lead was never saved. What it turned down still counts.
+        run.status = "failed"
+        db.commit()
+        assert judged() == ["Acme"]
+
+
 def test_a_rejection_covers_the_same_job_posted_elsewhere(client, session_factory):
     with session_factory() as db:
         user, profile = _owner(db)
@@ -2233,6 +2256,37 @@ def test_leads_already_out_when_the_target_is_reached_still_count(
         )
         assert result.stop_code == "target_reached"
         assert 2 <= len(result.leads) <= 2 + JUDGED_AT_ONCE - 1
+        _adds_up(result.funnel)
+
+
+def test_a_run_past_sixty_leads_is_still_saved(client, session_factory, six_at_once):
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 70)
+        limits = {**default_limits(), "target_leads": 60}
+        result = run_companies(
+            db, user.id, profile.id, _payload(limits=limits), _stages(SlowJudge()), TODAY
+        )
+        assert result.stop_code == "target_reached"
+        assert 60 < len(result.leads) <= 60 + JUDGED_AT_ONCE - 1
+        _adds_up(result.funnel)
+
+
+def test_a_run_with_hundreds_of_model_calls_is_still_saved(client, session_factory):
+    """Each posting the screen keeps is a second call, so a run makes more calls than checks."""
+
+    def turned_down(payload):
+        answer = Judge()(payload)
+        return {**answer, "judgment": {**answer["judgment"], "keep": False}}
+
+    with session_factory() as db:
+        user, profile = _owner(db)
+        _many(db, user, profile, 160)
+        limits = {**default_limits(), "max_pages": 300}
+        stages = replace(_stages(), verify=turned_down)
+        result = run_companies(db, user.id, profile.id, _payload(limits=limits), stages, TODAY)
+        assert (result.stop_code, result.pages, len(result.request_costs)) == ("finished", 160, 320)
+        assert result.funnel.turned_down == {"verify": 160}
         _adds_up(result.funnel)
 
 

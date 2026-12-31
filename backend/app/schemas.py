@@ -1726,9 +1726,10 @@ class ScoutServiceLead(BaseModel):
 
 
 class ScoutServiceResult(BaseModel):
-    """What the tailor service returns for one whole Scout run."""
+    """One whole Scout run, as the engine returns it. Its lists have no cap of their own: the
+    run's limits bound them, and a cap here would throw away a finished run."""
 
-    leads: list[ScoutServiceLead] = Field(default_factory=list, max_length=60)
+    leads: list[ScoutServiceLead] = Field(default_factory=list)
 
     @field_validator("leads", mode="before")
     @classmethod
@@ -1751,9 +1752,9 @@ class ScoutServiceResult(BaseModel):
     usage: ScoutServiceUsage = Field(default_factory=ScoutServiceUsage)
     cost_usd: float = Field(default=0.0, ge=0)
     model: str = ""
-    steps: list[ScoutStep] = Field(default_factory=list, max_length=500)
+    steps: list[ScoutStep] = Field(default_factory=list)
     cost_breakdown: dict[str, float] = Field(default_factory=dict)
-    request_costs: list[dict[str, Any]] = Field(default_factory=list, max_length=300)
+    request_costs: list[dict[str, Any]] = Field(default_factory=list)
     funnel: ScoutFunnel | None = None
 
 

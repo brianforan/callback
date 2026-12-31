@@ -30,7 +30,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.companies.catalog import catalog_url
@@ -40,6 +40,7 @@ from app.models import (
     JobJudgment,
     PostingLevel,
     ScoutRun,
+    TailorStatus,
     utcnow,
 )
 from app.scout.limits import title_keys
@@ -292,12 +293,24 @@ def load_memory(
 
     protected words, the brief's own technologies and title families, are never learned as
     words to pass on, however many jobs with them were turned down for other reasons.
+
+    A job kept by a run that then failed never became a lead, so its verdict is left out and the
+    job is judged again.
     """
+    failed_runs = select(ScoutRun.id).where(
+        ScoutRun.profile_id == profile_id, ScoutRun.status == TailorStatus.FAILED.value
+    )
     verdicts = {
         verdict.catalog_job_id: verdict
         for verdict in db.scalars(
             select(JobJudgment).where(
-                JobJudgment.profile_id == profile_id, JobJudgment.brief_key == key
+                JobJudgment.profile_id == profile_id,
+                JobJudgment.brief_key == key,
+                or_(
+                    JobJudgment.keep.is_(False),
+                    JobJudgment.run_id.is_(None),
+                    JobJudgment.run_id.not_in(failed_runs),
+                ),
             )
         )
     }

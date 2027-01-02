@@ -218,6 +218,7 @@ def _call_json(
     system: list[dict[str, Any]],
     user: str,
     schema: dict[str, Any],
+    no_answer: str = "The model gave no usable answer for this posting.",
 ) -> dict[str, Any]:
     asked = time.monotonic()
     try:
@@ -232,7 +233,7 @@ def _call_json(
         raise StageFailed(_model_error(exc), meter) from exc
     meter.add(_usage(message), time.monotonic() - asked)
     if _get(message, "stop_reason") in ("refusal", "max_tokens"):
-        raise StageFailed("The model gave no usable answer for this posting.", meter)
+        raise StageFailed(no_answer, meter)
     text = next(
         (
             _get(block, "text")

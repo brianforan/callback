@@ -128,6 +128,17 @@ def store_resume(
     return _add(db, profile, resume, label), True
 
 
+def set_source(resume: Resume, source: str, digest: str) -> None:
+    """Give a baseline new LaTeX in place. Its PDF is cleared, so the worker compiles it again."""
+    resume.source_tex = source
+    resume.plain_text = tex_to_text(source)
+    resume.word_count = len(resume.plain_text.split())
+    resume.content_sha256 = digest
+    resume.pdf = None
+    resume.pdf_pages = None
+    resume.pdf_error = None
+
+
 def store_pdf_resume(
     db: Session, profile: Profile, *, filename: str, raw: bytes, label: str | None
 ) -> tuple[Resume, bool]:
@@ -313,13 +324,7 @@ def update_source(
             "Another resume in this profile already has exactly this content.",
         )
 
-    resume.source_tex = source
-    resume.plain_text = tex_to_text(source)
-    resume.word_count = len(resume.plain_text.split())
-    resume.content_sha256 = digest
-    resume.pdf = None
-    resume.pdf_pages = None
-    resume.pdf_error = None
+    set_source(resume, source, digest)
     db.commit()
     logger.info("Saved edited source of baseline %s; its PDF will be compiled again", resume.id)
     return _to_out(resume, _application_count(db, resume.id))

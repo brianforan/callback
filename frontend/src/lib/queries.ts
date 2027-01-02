@@ -42,6 +42,8 @@ import type {
   RejectionSummary,
   Resume,
   ResumeDetail,
+  ResumeEdit,
+  ResumeEditStatus,
   ResumeInsights,
   Role,
   Scout,
@@ -503,6 +505,44 @@ export function useStartTailoring() {
     mutationFn: (postingId: string) =>
       request<TailorStatus>(`/api/postings/${postingId}/tailor`, { method: 'POST' }),
     onSuccess: (status, postingId) => queryClient.setQueryData(['tailor', postingId], status),
+  });
+}
+
+export function isEditing(edit: ResumeEdit | null | undefined): boolean {
+  return edit?.status === 'queued' || edit?.status === 'running';
+}
+
+/** The profile's latest request to edit baselines, polled while Claude works on it. */
+export function useResumeEdit(enabled: boolean) {
+  return useQuery({
+    queryKey: ['resume-edit'],
+    queryFn: () => request<ResumeEditStatus>('/api/resume-edits'),
+    enabled,
+    refetchInterval: (current) =>
+      isEditing(current.state.data?.edit) ? TAILOR_POLL_MS : false,
+  });
+}
+
+export function useRequestResumeEdit() {
+  return useMutation({
+    mutationFn: ({ instruction, resumeIds }: { instruction: string; resumeIds: string[] }) =>
+      request<ResumeEditStatus>('/api/resume-edits', {
+        method: 'POST',
+        body: JSON.stringify({ instruction, resume_ids: resumeIds }),
+      }),
+    onSuccess: (status) => queryClient.setQueryData(['resume-edit'], status),
+  });
+}
+
+/** Replaces the baselines with the reviewed result. Their old versions are kept. */
+export function useApplyResumeEdit() {
+  return useMutation({
+    mutationFn: (id: string) =>
+      request<ResumeEditStatus>(`/api/resume-edits/${id}/apply`, { method: 'POST' }),
+    onSuccess: (status) => {
+      queryClient.setQueryData(['resume-edit'], status);
+      refreshData();
+    },
   });
 }
 

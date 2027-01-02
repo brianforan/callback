@@ -18,6 +18,7 @@ import {
   IconEye,
   IconFileTypePdf,
   IconFileTypography,
+  IconSparkles,
   IconUpload,
   IconX,
 } from '@tabler/icons-react';
@@ -26,7 +27,7 @@ import { Link } from 'react-router-dom';
 
 import { MAX_BASELINES, ruleRows } from '../lib/baselines';
 import { downloadFile, formatDay } from '../lib/format';
-import { useSetVariant, useUploadBaseline, useVariantReport } from '../lib/queries';
+import { useMe, useSetVariant, useUploadBaseline, useVariantReport } from '../lib/queries';
 import {
   MAX_PDF_BYTES,
   PDF_ONLY_NOTE,
@@ -38,6 +39,7 @@ import {
 } from '../lib/resumeFiles';
 import { SECTIONS } from '../lib/sections';
 import type { Resume, ResumeEvidence, VariantSummary } from '../lib/types';
+import { ResumeEditModal } from './ResumeEditModal';
 import { ResumePreviewModal } from './ResumePreviewModal';
 
 interface BaselinesPanelProps {
@@ -354,14 +356,40 @@ export function BaselinesPanel({ resumes, onEditRules }: BaselinesPanelProps) {
   const empty = Math.max(0, MAX_BASELINES - baselines.length);
   // The report is extra detail: the cards still show their rules if it's slow or fails.
   const { data: report } = useVariantReport();
+  const { data: me } = useMe();
+  const [asking, setAsking] = useState(false);
+  const cantAsk =
+    me?.plan !== 'premium'
+      ? 'Part of Premium'
+      : baselines.some((resume) => resume.source_format === 'tex')
+        ? null
+        : 'Add a .tex baseline first';
 
   return (
     <Stack gap="sm">
-      <Text size="sm" c="dimmed">
-        Keep up to {MAX_BASELINES} baselines, one for each kind of job you go for, such as backend
-        or full-stack. Each has rules for the jobs it suits. Insights → Baselines checks every
-        saved posting against each one and says which to start from.
-      </Text>
+      <Group justify="space-between" align="flex-start" gap="sm">
+        <Text size="sm" c="dimmed" style={{ flex: '1 1 320px' }}>
+          Keep up to {MAX_BASELINES} baselines, one for each kind of job you go for, such as backend
+          or full-stack. Each has rules for the jobs it suits. Insights → Baselines checks every
+          saved posting against each one and says which to start from.
+        </Text>
+        <Tooltip label={cantAsk} disabled={cantAsk === null}>
+          <Button
+            size="compact-md"
+            variant="light"
+            color="violet"
+            leftSection={<IconSparkles size={16} />}
+            // data-disabled keeps the tooltip working, which a disabled button would block.
+            data-disabled={cantAsk !== null || undefined}
+            onClick={() => {
+              if (cantAsk === null) setAsking(true);
+            }}
+          >
+            Edit with Claude
+          </Button>
+        </Tooltip>
+      </Group>
+      <ResumeEditModal baselines={baselines} opened={asking} onClose={() => setAsking(false)} />
       <Grid gutter="sm">
         {baselines.map((resume) => (
           <Grid.Col key={resume.id} span={{ base: 12, md: 6, lg: 4 }}>

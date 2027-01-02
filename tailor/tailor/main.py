@@ -5,7 +5,8 @@ and require exactly one page. A result that isn't usable comes back as ok=false 
 the caller can retry with them. Scout's stages (/pipeline/judge, /pipeline/brief and
 /companies/*) each make one short model call or read a few pages; Callback's worker runs the
 search itself. /reject-analysis makes one short call comparing a rejected posting with the resume
-sent and the fact sheet. /companies/research searches the web for one company's snapshot.
+sent and the fact sheet. /resume-edit makes one call that edits resumes as their owner asks.
+/companies/research searches the web for one company's snapshot.
 /postings/fetch reads one posting's link with code, no model. Nothing is
 stored here between requests, and no LaTeX runs here.
 """
@@ -40,6 +41,7 @@ from tailor.model import (
 )
 from tailor.pipeline import StageFailed, judge_posting, read_work, write_brief
 from tailor.reject_analysis import analyze_rejection
+from tailor.resume_edit import edit_resumes
 from tailor.schemas import (
     POSTING_TEXT_MAX,
     SHORT_TEXT_MAX,
@@ -61,6 +63,8 @@ from tailor.schemas import (
     RepricedCost,
     RepriceRequest,
     RepriceResponse,
+    ResumeEditRequest,
+    ResumeEditResponse,
     SameCompanyRequest,
     SameCompanyResponse,
     SearchUsage,
@@ -297,6 +301,20 @@ def pipeline_brief(request: BriefRequest) -> BriefResponse:
     _key_or_503()
     try:
         return write_brief(get_search_message(), request, get_settings())
+    except StageFailed as exc:
+        raise _failed(str(exc), exc.cost.spent_json()) from exc
+
+
+@app.post("/resume-edit", response_model=ResumeEditResponse)
+def resume_edit(request: ResumeEditRequest) -> ResumeEditResponse:
+    """The edits that make one requested change to a person's resumes. One model call."""
+    if not get_settings().anthropic_api_key:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Resume editing isn't set up: no Anthropic API key",
+        )
+    try:
+        return edit_resumes(get_create_message(), request, get_settings())
     except StageFailed as exc:
         raise _failed(str(exc), exc.cost.spent_json()) from exc
 

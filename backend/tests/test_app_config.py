@@ -31,12 +31,13 @@ def test_every_setting_starts_at_its_default(admin):
 
 def test_defaults_match_what_compose_passed_before_the_move():
     """A server whose .env holds only secrets ran on these, so moving them changed nothing.
-    The Scout ones are new."""
+    The Scout and resume edit ones are new."""
     assert {key: SPECS_BY_KEY[key].default for key in SPECS_BY_KEY} == {
         "smartsearch_daily_runs": 2,
         "smartsearch_daily_briefs": 10,
         "smartsearch_run_max_usd": 2.0,
         "tailor_daily_limit": 5,
+        "resume_edit_daily_limit": 10,
         "reject_analysis_daily_limit": 20,
         "company_research_daily_limit": 10,
         "company_research_max_age_days": 30,

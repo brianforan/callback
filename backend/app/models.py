@@ -575,6 +575,39 @@ class TailorJob(Base):
     result_resume: Mapped[Resume | None] = relationship(foreign_keys=[result_resume_id])
 
 
+class ResumeEdit(Base):
+    """One request, in the user's words, to change some of a profile's baselines.
+
+    The tailor worker fills in items; nothing touches a baseline until the user applies it.
+    """
+
+    __tablename__ = "resume_edits"
+    __table_args__ = (CheckConstraint(TAILOR_STATUS_CHECK, name="ck_resume_edits_status"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    # None once the profile is deleted. The request stays, since the daily limit counts it and
+    # the Spend page reports what it cost.
+    profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("profiles.id", ondelete="SET NULL"), index=True
+    )
+    instruction: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(10), index=True)
+    # What the model couldn't do, or why the request failed. Empty when there's nothing to say.
+    note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # One schemas.ResumeEditItem per baseline: its new source, or why there isn't one.
+    items: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    usage: Mapped[dict[str, int]] = mapped_column(JSON, default=dict)
+    cost_usd: Mapped[float] = mapped_column(default=0.0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the user replaced their baselines with the result.
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class RejectAnalysis(Base):
     """What a rejected application's posting asked for that the resume sent didn't show.
 

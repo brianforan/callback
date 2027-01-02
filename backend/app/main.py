@@ -21,6 +21,7 @@ from app.routers import (
     postings,
     profiles,
     reject_analysis,
+    resume_edits,
     resumes,
     scout,
     skills,
@@ -44,6 +45,7 @@ app.include_router(analytics.router)
 app.include_router(fact_sheet.router)
 app.include_router(skills.router)
 app.include_router(tailor.router)
+app.include_router(resume_edits.router)
 app.include_router(reject_analysis.router)
 app.include_router(company_research.router)
 app.include_router(company_insights.router)

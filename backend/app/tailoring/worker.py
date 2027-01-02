@@ -3,7 +3,8 @@
 For each job: gather the baseline, posting, checklist gaps and fact sheet, send them to the tailor
 service, check what comes back with plain rules, and on success save the resume and stage the
 posting with it. A result that fails the checks is retried once with the reasons, then the job fails
-with them. Nothing is ever submitted. With no tailoring waiting, it researches one queued company
+with them. Nothing is ever submitted. With no tailoring waiting, it works on one request to edit
+baselines (app.tailoring.edit_worker); then it researches one queued company
 (app.research.snapshot_worker), so a rejection's company is researched before its report; then it
 runs one queued rejection analysis (app.research.analysis_worker); then it reads the text of one
 posting saved with a link and no text (app.postings.text); then it reads again the skills of a batch
@@ -53,6 +54,12 @@ from app.resumes.matching import JobFacts, build_profile, facts_from_posting, sc
 from app.resumes.variants import load_baselines, pick_baseline
 from app.routers.resumes import store_resume
 from app.schemas import CompileServiceResult, TailorServiceResult
+from app.tailoring.edit_worker import (
+    claim_next_edit,
+    fail_stale_edits,
+    http_editor,
+    run_edit_safely,
+)
 from app.tailoring.rules import (
     TAILORING_RULES,
     FactSheetSkills,
@@ -413,6 +420,7 @@ def main() -> None:
         ) as compiler_client,
     ):
         send = http_sender(tailor_client)
+        edit_resumes = http_editor(tailor_client)
         analyze = http_analyzer(tailor_client)
         research = http_researcher(tailor_client)
         fetch_text = http_text_fetcher(tailor_client)
@@ -427,11 +435,16 @@ def main() -> None:
             try:
                 with SessionLocal() as db:
                     fail_stale(db, utcnow(), settings.tailor_timeout_seconds)
+                    fail_stale_edits(db, utcnow(), settings.tailor_timeout_seconds)
                     fail_stale_analyses(db, utcnow(), settings.tailor_timeout_seconds)
                     fail_stale_research(db, utcnow(), settings.tailor_timeout_seconds)
                     job = claim_next(db)
                     if job is not None:
                         _run_safely(db, job, send)
+                        return True
+                    edit = claim_next_edit(db)
+                    if edit is not None:
+                        run_edit_safely(db, edit, edit_resumes, compile_tex)
                         return True
                     snapshot = claim_next_research(db)
                     if snapshot is not None:

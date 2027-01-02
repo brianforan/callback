@@ -78,6 +78,16 @@ SPECS: tuple[ConfigSpec, ...] = (
         default=5,
     ),
     ConfigSpec(
+        key="resume_edit_daily_limit",
+        label="Resume edits per premium user a day",
+        help="Each makes at most two Sonnet calls. Counted from midnight UTC, failed ones too.",
+        unit="edits",
+        kind=int,
+        minimum=0,
+        maximum=1000,
+        default=10,
+    ),
+    ConfigSpec(
         key="reject_analysis_daily_limit",
         label="Rejection analyses per user a day",
         help="One Haiku call each. More wait in the queue for the next UTC day.",

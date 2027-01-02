@@ -702,6 +702,41 @@ export interface TailorStatus {
   daily_limit: number | null;
 }
 
+/** Lines that differ. An empty before is an addition, an empty after a removal. */
+export interface TextChange {
+  before: string;
+  after: string;
+}
+
+/** What a request came to for one baseline. No changes and no reasons means it needed none. */
+export interface ResumeEditItem {
+  resume_id: string;
+  label: string;
+  changes: TextChange[];
+  changelog: string[];
+  pages: number | null;
+  previous_pages: number | null;
+  reasons: string[];
+}
+
+export interface ResumeEdit {
+  id: string;
+  instruction: string;
+  status: TailorJobStatus;
+  note: string;
+  items: ResumeEditItem[];
+  created_at: string;
+  finished_at: string | null;
+  applied_at: string | null;
+}
+
+export interface ResumeEditStatus {
+  edit: ResumeEdit | null;
+  used_today: number;
+  /** Null when the admin lifted this user's daily caps. */
+  daily_limit: number | null;
+}
+
 export type Plan = 'free' | 'premium';
 export type FitMode = 'wide' | 'balanced' | 'close';
 /** Scout has one engine now, stored as 'companies'. Older runs may name the others. */
@@ -970,7 +1005,7 @@ export interface SpendTokens {
 
 export interface SpendJob {
   id: string;
-  kind: 'scout' | 'tailoring' | 'rejection_analysis' | 'company_research';
+  kind: 'scout' | 'tailoring' | 'resume_edit' | 'rejection_analysis' | 'company_research';
   email: string;
   created_at: string;
   status: string;
@@ -1036,6 +1071,7 @@ export interface Spend {
     /** Rejection reports and company research snapshots their rejections started. */
     analyses: number;
     research: number;
+    resume_edits: number;
     leads: number;
     measured_usd: number;
     median_run_usd: number | null;

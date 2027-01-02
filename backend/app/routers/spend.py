@@ -15,6 +15,7 @@ from app.models import (
     CompanyResearch,
     CreditTopUp,
     RejectAnalysis,
+    ResumeEdit,
     ScoutBrief,
     ScoutRun,
     TailorJob,
@@ -109,6 +110,22 @@ def get_spend(admin: AdminUser, db: Db) -> SpendOut:
             )
         )
     ).all()
+    edits = db.scalars(
+        select(ResumeEdit)
+        .where(ResumeEdit.status.in_(("done", "failed")))
+        .options(
+            load_only(
+                ResumeEdit.id,
+                ResumeEdit.user_id,
+                ResumeEdit.status,
+                ResumeEdit.note,
+                ResumeEdit.cost_usd,
+                ResumeEdit.usage,
+                ResumeEdit.created_at,
+                ResumeEdit.finished_at,
+            )
+        )
+    ).all()
     users = {user.id: user for user in db.scalars(select(User)).all()}
     costs = db.scalars(select(BillingCost)).all()
     topups = db.scalars(
@@ -136,10 +153,10 @@ def get_spend(admin: AdminUser, db: Db) -> SpendOut:
             today,
             _DAYS,
             briefs,
-            [*analyses, *research],
+            [*analyses, *research, *edits],
         ),
-        users=spend.per_user(users, runs, tailorings, analyses, research),
-        jobs=spend.jobs(users, runs, tailorings, analyses, research),
+        users=spend.per_user(users, runs, tailorings, analyses, research, edits),
+        jobs=spend.jobs(users, runs, tailorings, analyses, research, edits),
     )
 
 
